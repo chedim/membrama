@@ -17,7 +17,7 @@ fn a_full_command_line_is_the_config() {
     assert_eq!(parse(&full()), Ok(Config {
         peer: "membrama".into(), ns: "membrama".into(), model: "/m/qwen3.gguf".into(), n_ctx: 2048,
         numbers: Numbers { slots: 256, key_cap: 128, val_cap: 4096, epoch: 1, spins: 1_000_000, depth: 32 },
-        bank_cap: 2_000_000_000, max_banks: 1, die_with_parent: true, token_file: None, brain: None,
+        bank_cap: 2_000_000_000, max_banks: 1, die_with_parent: true, token_file: None, brain: None, v2: None,
     }));
 }
 
@@ -52,6 +52,28 @@ fn a_token_file_is_optional_and_named_when_given() {
     let mut a = full(); a.push("--token-file".into()); a.push("/d/peers/membrama.token".into());
     assert_eq!(parse(&a).unwrap().token_file.as_deref(), Some("/d/peers/membrama.token"));
     assert_eq!(parse(&full()).unwrap().token_file, None);
+}
+
+#[test]
+fn v2_requires_all_four_valid_owner_numbers() {
+    assert!(parse(&full()).unwrap().v2.is_none());
+    let opts = [("--queue-bytes", "4096"), ("--window", "16"), ("--stall-s", "60"), ("--reassembly-bytes", "100000")];
+    let mut a = full();
+    for (k, v) in opts { a.extend([k.into(), v.into()]); }
+    let p = parse(&a).unwrap().v2.unwrap();
+    assert_eq!((p.queue_bytes, p.window, p.stall_s, p.reassembly_bytes), (4096, 16, 60.0, 100000));
+    for (k, _) in opts {
+        let mut missing = a.clone();
+        let i = missing.iter().position(|v| v == k).unwrap();
+        missing.drain(i..i + 2);
+        assert!(parse(&missing).unwrap_err().contains(k));
+    }
+    for (k, _) in opts {
+        let mut bad = a.clone();
+        let i = bad.iter().position(|v| v == k).unwrap();
+        bad[i + 1] = "0".into();
+        assert!(parse(&bad).unwrap_err().contains(k));
+    }
 }
 
 #[test]

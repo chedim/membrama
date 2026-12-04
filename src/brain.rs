@@ -192,6 +192,7 @@ impl Brain {
         if !self.subscribed {
             peer.subscribe(Target::Id(format!("membrane::LogView:{}", self.ns)), None)?;
             peer.subscribe(Target::Id(DOCTRINE_ID.into()), None)?;
+            if peer.speaks_v2() { peer.read_req(DOCTRINE_ID, &[])?; }
             peer.subscribe(Target::Prefix(BANNERS.into()), None)?;
             for (pack, text, what) in [(GUARD_PACK, guard_pack(&self.ns), "the guard pack"), (VIEWER_PACK, viewer_pack(&self.ns), "the log tab pack")] {
                 let wid = peer.write(&format!("Pack:{pack}"), "text", &json!(text))?;
@@ -348,10 +349,13 @@ impl Brain {
         let cap = peer.val_cap() as usize;
         let mut live = String::new();
         let mut live_err: Option<String> = None;
+        let mut pump_err: Option<String> = None;
         let result = model.step_live(&step.messages, &self.tools, &mut |piece: &str| {
             live.push_str(piece);
             if live_err.is_none() { if let Err(e) = peer.publish(LOOP_ID, "live", &json!(live_tail(&live, cap))) { live_err = Some(e); } }
+            if pump_err.is_none() { if let Err(e) = peer.pump_during_generation() { pump_err = Some(e); } }
         });
+        if let Some(e) = pump_err { return Err(e); }
         if !live.is_empty() || live_err.is_some() { peer.publish(LOOP_ID, "live", &json!(""))?; }
         if let Some(e) = live_err { self.fail(peer, &format!("the live view of the round could not be written: {e}")); }
         let reply = match result {

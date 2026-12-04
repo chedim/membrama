@@ -18,7 +18,7 @@ fn serve(cfg: Config) {
     let parent = if cfg.die_with_parent {
         std::env::var("GRAPHLINK_PARENT").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or_else(std::os::unix::process::parent_id)
     } else { 0 };
-    let mut peer = Peer::attach(&cfg.peer, &cfg.ns, &cfg.numbers).unwrap_or_else(|e| fail(&format!("cannot attach the seat's regions: {e}")));
+    let mut peer = Peer::attach_with(&cfg.peer, &cfg.ns, &cfg.numbers, cfg.v2).unwrap_or_else(|e| fail(&format!("cannot attach the seat's regions: {e}")));
     if let Some(path) = &cfg.token_file {
         let token = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("cannot read the token file {path}: {e}")));
         peer = peer.with_token(token.trim().to_string());   // the token is never printed
@@ -47,6 +47,6 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("serve") => serve(parse(&args[1..]).unwrap_or_else(|e| fail(&e))),
-        _ => fail("usage: membrama serve --peer <name> --ns <namespace> --model <gguf> --n-ctx <n> --slots <n> --key-cap <n> --val-cap <n> --epoch <n> --spins <n> --depth <n> --bank-cap <bytes> [--max-banks <n>] [--token-file <path>] [--die-with-parent] [--loop --loop-delta-cap <n> --loop-max-new <n> --loop-max-rounds <n> --loop-ask-ms <n> --loop-start head|beginning]"),
+        _ => fail("usage: membrama serve --peer <name> --ns <namespace> --model <gguf> --n-ctx <n> --slots <n> --key-cap <n> --val-cap <n> --epoch <n> --spins <n> --depth <n> --bank-cap <bytes> [--max-banks <n>] [--token-file <path>] [--die-with-parent] [--queue-bytes <bytes> --window <n> --stall-s <seconds> --reassembly-bytes <bytes>] [--loop --loop-delta-cap <n> --loop-max-new <n> --loop-max-rounds <n> --loop-ask-ms <n> --loop-start head|beginning]"),
     }
 }

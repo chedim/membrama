@@ -137,7 +137,8 @@ impl Handler {
 
     /// Takes what the seat wrote and runs every request that is complete and not yet run; returns the peer's events.
     pub fn tick(&mut self, peer: &mut Peer, generator: &mut dyn Generator) -> Result<Vec<Event>, String> {
-        let events = peer.poll()?;
+        let mut events = peer.poll()?;
+        if !peer.is_open() { return Ok(events); }
         let seen_removals = peer.before();   // the seat's removals counted before this turn's reading, acknowledged after it
         if !self.subscribed && peer.is_open() {
             peer.subscribe(Target::Prefix(REQUEST.into()), None)?;
@@ -146,7 +147,7 @@ impl Handler {
             peer.subscribe(Target::Prefix(TOOL.into()), None)?;
             self.subscribed = true;
         }
-        let ids: BTreeMap<String, String> = peer.scan(REQUEST)?.into_iter().map(|(eid, _, _)| { let id = eid[REQUEST.len()..].to_string(); (eid, id) }).collect();
+        let ids: BTreeMap<String, String> = peer.scan_ids(REQUEST)?.into_iter().map(|eid| { let id = eid[REQUEST.len()..].to_string(); (eid, id) }).collect();
         // a request the seat has retired: its reply and chunks are retired too (their cells become Gone, and their slots can be reused once the seat has acknowledged)
         let retired: Vec<String> = self.finished.keys().filter(|e| !ids.contains_key(*e)).cloned().collect();
         for e in retired {
@@ -163,7 +164,11 @@ impl Handler {
             }
         }
         // say the seat's removals have been seen and take the slots the seat has acknowledged; a table with no slot left for the acknowledgement is said once and tried again next turn
-        if let Err(e) = peer.after(seen_removals) { if !self.reclaim_warned { self.reclaim_warned = true; eprintln!("membrama: reclaiming slots: {e}"); } }
+        if let Err(e) = peer.after(seen_removals) {
+            if peer.speaks_v2() { return Err(e); }
+            if !self.reclaim_warned { self.reclaim_warned = true; eprintln!("membrama: reclaiming slots: {e}"); }
+        }
+        events.extend(peer.take_deferred());
         Ok(events)
     }
 }
@@ -190,6 +195,7 @@ fn run(peer: &mut Peer, generator: &mut dyn Generator, request: &str, job: &Job)
     let mut chunks = 0usize;       // chunk nodes started
     let mut current = String::new();
     let mut failed: Option<String> = None;
+    let mut transport_failed: Option<String> = None;
     let mut aborted = false;
     let mut full = String::new();   // everything the model wrote: a chat reply is parsed for tool calls at the end
     let result = generator.generate(job, &mut |piece: &str| {
@@ -206,8 +212,10 @@ fn run(peer: &mut Peer, generator: &mut dyn Generator, request: &str, job: &Job)
             rest = &rest[take..];
             if let Err(e) = peer.publish(&chunk(&job.id, chunks - 1), "text", &json!(current)).and_then(|_| peer.publish(&r, "chunks", &json!(chunks))) { failed = Some(e); return false; }
         }
+        if let Err(e) = peer.pump_during_generation() { transport_failed = Some(e); return false; }
         match peer.read(request, "abort") { Ok(v) if truthy(v.as_ref()) => { aborted = true; false } Ok(_) => true, Err(e) => { failed = Some(e); false } }
     });
+    if let Some(e) = transport_failed { return Err(e); }
     match (failed, result) {
         (Some(e), _) | (None, Err(e)) => finish(peer, &job.id, "error", chunks, None, Some(&e)),
         (None, Ok(usage)) => {

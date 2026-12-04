@@ -2,6 +2,7 @@
 //! (the regions' sizes must equal what the seat declared; the model's context and the bank limits are the owner's choices).
 use crate::brain::{BrainConfig, Start};
 use crate::peer::Numbers;
+use graphlink_shm::v2::V2Params;
 use std::collections::HashMap;
 
 #[derive(Debug, PartialEq)]
@@ -24,6 +25,7 @@ pub struct Config {
     pub token_file: Option<String>,
     /// The loop's numbers, when `--loop` is given.
     pub brain: Option<BrainConfig>,
+    pub v2: Option<V2Params>,
 }
 
 /// Banks are on unless the limit says otherwise: the owner's choice (2026-11-18), and the measured limit (a bank is safe only alone in a prompt).
@@ -31,7 +33,7 @@ pub const DEFAULT_MAX_BANKS: usize = 1;
 
 const LOOP_OPTS: [&str; 5] = ["--loop-delta-cap", "--loop-max-new", "--loop-max-rounds", "--loop-ask-ms", "--loop-start"];
 
-const VALUED: [&str; 18] = ["--token-file", "--peer", "--ns", "--model", "--n-ctx", "--slots", "--key-cap", "--val-cap", "--epoch", "--spins", "--depth", "--bank-cap", "--max-banks", "--loop-delta-cap", "--loop-max-new", "--loop-max-rounds", "--loop-ask-ms", "--loop-start"];
+const VALUED: [&str; 22] = ["--queue-bytes", "--window", "--stall-s", "--reassembly-bytes", "--token-file", "--peer", "--ns", "--model", "--n-ctx", "--slots", "--key-cap", "--val-cap", "--epoch", "--spins", "--depth", "--bank-cap", "--max-banks", "--loop-delta-cap", "--loop-max-new", "--loop-max-rounds", "--loop-ask-ms", "--loop-start"];
 
 pub fn parse(args: &[String]) -> Result<Config, String> {
     let mut got: HashMap<&str, &str> = HashMap::new();
@@ -58,10 +60,17 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
     } else if let Some(o) = LOOP_OPTS.iter().find(|o| got.contains_key(**o)) {
         return Err(format!("{o} is a number of the loop, which --loop turns on"));
     } else { None };
+    let v2 = V2Params::parse(&|o| got.get(o).map(|v| v.to_string()))?;
+    if let Some(p) = v2 {
+        for (o, value) in [("--queue-bytes", p.queue_bytes), ("--reassembly-bytes", p.reassembly_bytes)] {
+            if value == 0 || got[o].parse::<usize>().ok() != Some(value) { return Err(format!("{o}: must be a positive integer")); }
+        }
+        if p.window == 0 || got["--window"].parse::<u64>().ok() != Some(p.window) { return Err("--window: must be a positive integer".into()); }
+    }
     Ok(Config {
         peer: text("--peer")?, ns: text("--ns")?, model: text("--model")?, n_ctx: num(&got, "--n-ctx")?,
         numbers: Numbers { slots: num(&got, "--slots")?, key_cap: num(&got, "--key-cap")?, val_cap: num(&got, "--val-cap")?, epoch: num(&got, "--epoch")?, spins: num(&got, "--spins")?, depth: num(&got, "--depth")? },
         bank_cap: num(&got, "--bank-cap")?, max_banks: if got.contains_key("--max-banks") { num(&got, "--max-banks")? } else { DEFAULT_MAX_BANKS }, die_with_parent,
-        token_file: got.get("--token-file").map(|v| v.to_string()), brain,
+        token_file: got.get("--token-file").map(|v| v.to_string()), brain, v2,
     })
 }

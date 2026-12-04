@@ -42,6 +42,60 @@ fn request(seat: &mut FakeSeat, id: &str, n: usize, settings: J) {
 }
 
 #[test]
+fn v2_generation_pumps_abort_and_preserves_unrelated_events() {
+    use graphlink_core::frame::ValBody;
+    use graphlink_core::link::{Link, Me};
+    use graphlink_core::replica::{ReaderLimits, Replica};
+    use graphlink_core::transport::Transport;
+    use graphlink_shm::v2::V2Params;
+    use graphlink_shm::{remove_region, Shm};
+    let name = format!("v2t{}a", std::process::id());
+    for r in ["ctl", "sc", "pc"] { let _ = remove_region(&format!("/gl-{name}-{r}")); }
+    let mut ctl = Shm::create(format!("/gl-{name}-ctl"), 65536).unwrap();
+    let mut link = Link::new(Me { ns: "membrane".into(), build: "test".into(), epoch: 1.0, support: vec![1, 2], initiator: true });
+    ctl.send(&link.open()).unwrap();
+    let p = V2Params { queue_bytes: 8192, window: 128, stall_s: 60.0, reassembly_bytes: 100000 };
+    let mut peer = Peer::attach_with(&name, "membrama", &common::NUMBERS, Some(p)).unwrap();
+    peer.poll().unwrap();
+    while let Some(f) = ctl.recv().unwrap() { link.receive(f); }
+    let sub = link.send(vec![Op::Sub { target: Target::Prefix("membrama::".into()), props: None, limit: None }]).unwrap();
+    ctl.send(&sub).unwrap();
+    let mut handler = Handler::new();
+    handler.tick(&mut peer, &mut FakeGen::default()).unwrap();
+    while let Some(f) = ctl.recv().unwrap() { link.receive(f); }
+    let vals = vec![
+        Op::Val { id: "membrane::LlmPart:1:0".into(), r: 1.0, rid: None, body: ValBody::Props(json!({"kind":"text", "text":"hello"})) },
+        Op::Val { id: "membrane::LlmRequest:1".into(), r: 1.0, rid: None, body: ValBody::Props(json!({"server":"m", "parts":["membrane::LlmPart:1:0"], "settings":{"max_new":10}})) },
+    ];
+    let f = link.send(vals).unwrap(); ctl.send(&f).unwrap();
+    struct During<'a> { ctl: &'a mut Shm, link: &'a mut Link, stopped: bool }
+    impl Generator for During<'_> {
+        fn generate(&mut self, _: &Job, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Usage, String> {
+            let f = self.link.send(vec![
+                Op::Val { id: "membrane::LlmRequest:1".into(), r: 2.0, rid: None, body: ValBody::Props(json!({"abort":true})) },
+                Op::Res { wid: "other".into(), refused: None },
+            ]).unwrap();
+            self.ctl.send(&f).unwrap();
+            self.stopped = !on_text("hi");
+            Ok(Usage::default())
+        }
+    }
+    let mut generator = During { ctl: &mut ctl, link: &mut link, stopped: false };
+    let events = handler.tick(&mut peer, &mut generator).unwrap();
+    assert!(generator.stopped);
+    assert!(events.iter().any(|e| matches!(e, Event::Op(Op::Res { wid, .. }) if wid == "other")));
+    let mut replica = Replica::new(ReaderLimits { reassembly_bytes: 100000 });
+    while let Some(f) = ctl.recv().unwrap() {
+        let (events, _) = link.receive(f);
+        for e in events { if let Event::Op(op) = e { replica.apply(&op); } }
+    }
+    assert_eq!(replica.get("membrama::Reply:1").unwrap().props["state"], json!("aborted"));
+    assert_eq!(replica.get("membrama::Chunk:1:0").unwrap().props["text"], json!("hi"));
+    assert_eq!(link.unacked(), 0);
+    for r in ["ctl", "sc", "pc"] { let _ = remove_region(&format!("/gl-{name}-{r}")); }
+}
+
+#[test]
 fn a_complete_request_is_run_and_answered() {
     let (mut seat, mut peer, mut h) = started("t1");
     part(&mut seat, "1", 0, "Context: ");
