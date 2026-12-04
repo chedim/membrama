@@ -1,6 +1,6 @@
 # membrama: design
 
-Status: design only, no code yet. Every number below is marked as measured (with where), the owner's, or open.
+Status: the turn, peer, bank store and loop are implemented; the measurements and open points below are not guarantees.
 
 ## What it is
 
@@ -44,6 +44,14 @@ The names below are a proposal for the owner to confirm. A cell value is at most
 - **The module never changes the prompt.** An entity part may be served from a bank or read as text; the tokens the model sees are the same. If anything about a bank is doubtful (missing, stale, too many, a part that did not fit), the text is read.
 - **Speed.** Shared memory has no wake-up signal: the seat notices a new chunk on its next loop turn (up to 50 ms today), so a reply arrives in steps of that size. Faster wake-up is a separate number for the owner.
 - **Cleaning up** the reply and chunk nodes of finished requests (who deletes them, and when) is open.
+
+## GraphLink v2 (opt-in)
+
+By default membrama offers v1 only. Supplying all four options `--queue-bytes`, `--window`, `--stall-s` and `--reassembly-bytes` offers v1 and v2; none has a default. Integer limits must be positive integers and the stall time must be positive and finite. The other existing options, including cell dimensions and `--val-cap`, remain required. Against a v1 seat the peer creates its table after the hello and waits for the seat's table. Against a v2 seat it uses only the control rings, with `graphlink-shm` 0.1.8's coalescing owner and a replica; subscriptions control what is sent. Reads, removals and entity-level refusals are applied to the replica, and unsubscribe clears its selected entries. A refusal takes precedence over previously received properties. The replica is also held inside the library's `Side`, so received values are currently stored twice.
+
+The loop sends a `read` for the doctrine when using v2: it seeds the draft only after a `gone` answer, not merely because no event has arrived. A seat must answer that read (including missing nodes) for seeding to work. No compatible real v2 seat has been verified here. Overlapping subscriptions followed by unsubscribe may discard values still covered by another subscription; a fresh update is needed. A missing fallback table is retried; other attachment errors stop the peer. On an opt-in link a received `bye` or failed hello stops the peer; a v2 frame gap or refused frame stops it rather than continuing with an inconsistent replica. There is no reconnect or replay here. A v2 request can still start before an optional chunked property arrives; the protocol does not provide a request-completeness barrier here.
+
+The peer pumps and acknowledges while streamed pieces are produced and preserves unrelated events for the handler and loop. This does not pump during model prefill or a non-streaming call, so a sufficiently long call can still exceed the stall limit. The loop's model interface cannot interrupt a non-streaming call on a transport error. Tests exercise a fake seat over real shared-memory rings, not a live seat or model.
 
 ## The bank
 
