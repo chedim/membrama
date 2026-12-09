@@ -41,6 +41,10 @@ SEQ       = int(env("SEQ", "320"))
 LR        = float(env("LR", "2e-4"))
 EVAL_FRAC = float(env("EVAL_FRAC", "0.2"))
 MARGIN    = float(env("MARGIN", "0.0"))
+PASSRATE_MARGIN = float(env("PASSRATE_MARGIN", "0.0"))   # promote only if adapted pass-rate > base + this
+EVAL_N    = int(env("EVAL_N", "8"))
+EVAL_MAXNEW = int(env("EVAL_MAXNEW", "200"))
+EVAL_PORT = int(env("EVAL_PORT", "4113"))
 SEED      = int(env("SEED", "1"))
 PY        = env("PY", sys.executable)
 
@@ -68,6 +72,25 @@ def to_ids(tok, msgs, call):
     text = tok.apply_chat_template(msgs + [{"role": "assistant", "content": tgt}], tokenize=False)
     ids = tok(text, return_tensors="pt").input_ids.to("mps")
     return ids[:, :SEQ] if ids.shape[1] > SEQ else ids
+
+
+def eval_pass_rate():
+    """Run tools/eval_pass_rate.py (base vs this adapter, on a scratch seat); return (base, adapted)."""
+    import re
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eval_pass_rate.py")
+    if not os.path.exists(script):
+        return None, None
+    e = os.environ.copy()
+    e.update({"ADAPTER": OUTDIR, "MODEL": MODEL, "DATASET": DATASET, "N": str(EVAL_N), "MAXNEW": str(EVAL_MAXNEW), "PORT": str(EVAL_PORT)})
+    r = subprocess.run([PY, script], capture_output=True, text=True, env=e)
+    base = adapt = None
+    for line in (r.stdout or "").splitlines():
+        m = re.search(r"pass-rate base=([0-9.]+) adapted=([0-9.]+)", line)
+        if m:
+            base, adapt = float(m.group(1)), float(m.group(2))
+    if base is None:
+        print((r.stdout or "")[-400:]); print((r.stderr or "")[-400:])
+    return base, adapt
 
 
 def main():
@@ -108,14 +131,23 @@ def main():
         if step % 10 == 0:
             print("step", step, "loss", float(loss))
     adapted = eval_loss()
-    print(f"held-out loss base={base:.4f} adapted={adapted:.4f} margin={MARGIN}")
-    if not (adapted < base - MARGIN):
-        print("HELD: the adapter does not beat the base on held-out loss; keeping the current adapter")
-        return
-
+    print(f"held-out loss base={base:.4f} adapted={adapted:.4f} (info only; the gate is pass-rate)")
+    # save the candidate so the pass-rate eval can load it, then FREE this model (the eval loads its own; 32 GB)
     os.makedirs(OUTDIR, exist_ok=True)
     model.save_pretrained(OUTDIR)
     tok.save_pretrained(OUTDIR)
+    del model
+    import gc; gc.collect()
+    try: torch.mps.empty_cache()
+    except Exception: pass
+    base_r, adapt_r = eval_pass_rate()
+    if base_r is None:
+        print("HELD: the pass-rate eval could not run; keeping the current adapter")
+        return
+    print(f"pass-rate base={base_r:.2f} adapted={adapt_r:.2f} margin={PASSRATE_MARGIN}")
+    if not (adapt_r > base_r + PASSRATE_MARGIN):
+        print("HELD: the adapter does not raise the executable-c1f pass-rate; keeping the current adapter")
+        return
     tmp = TARGET + ".new.gguf"
     r = subprocess.run([PY, CONVERTER, OUTDIR, "--base", MODEL, "--outfile", tmp, "--outtype", "f16"])
     if r.returncode != 0 or not os.path.exists(tmp):

@@ -7,7 +7,7 @@ beats the base model on a held-out split**, then installs it where membrana hot-
 ```
 membrama --loop-dataset  →  .membrane/membrama-dataset.jsonl   (prompt, c1f call, result, pass)
         tools/train_adapter.py  →  LoRA (PEFT/MPS) on the passing pairs
-                               →  held-out eval: adapter loss vs base loss
+                               →  pass-rate eval on a scratch seat: adapter vs base
                                →  PROMOTE only if adapter < base − MARGIN
                                →  convert to GGUF-LoRA, install .membrane/membrama-adapter.gguf (keep .prev)
 membrama --lora <that file>  →  hot-swaps between steps (no restart)
@@ -24,7 +24,7 @@ STEPS=200 SEQ=320 <venv>/bin/python tools/train_adapter.py
 Env: `DATASET MODEL CONVERTER OUTDIR TARGET STEPS SEQ LR EVAL_FRAC MARGIN SEED` (see the script header).
 
 ## Promote vs hold
-- **PROMOTED** — the adapter's held-out loss beats the base; it is installed at `TARGET` and membrana
+- **PROMOTED** — the adapter's executable-c1f pass-rate beats the base (on a scratch seat); it is installed at `TARGET` and membrana
   hot-swaps it. The prior adapter is kept at `TARGET.prev.gguf`.
 - **HELD** — no improvement; the current adapter stays (nothing installed). This is the gate doing its job.
 
