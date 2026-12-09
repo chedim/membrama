@@ -35,9 +35,21 @@ fn serve(cfg: Config) {
     if let Some(a) = lora { if let Err(e) = generator.set_lora(a, cfg.lora_scale) { eprintln!("membrama: the lora adapter could not be applied: {e}; using the base model"); } }
     let mut handler = Handler::new();
     let mut brain = cfg.brain.clone().map(|b| Brain::new(b, &cfg.ns));
+    let mut lora_mtime = cfg.lora.as_ref().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok());
     let started = std::time::Instant::now();
     eprintln!("membrama: serving {} as {} (model {})", cfg.peer, cfg.ns, cfg.model);
     loop {
+        // hot-swap the corrective adapter between steps: when its file changed and no step is in flight, load the new weights and reset the KV
+        if let Some(path) = &cfg.lora {
+            let m = std::fs::metadata(path).ok().and_then(|md| md.modified().ok());
+            let idle = brain.as_ref().map_or(true, |b| b.idle());
+            if m.is_some() && m != lora_mtime && idle {
+                match generator.reload_lora(std::path::Path::new(path), cfg.lora_scale) {
+                    Ok(()) => { lora_mtime = m; eprintln!("membrama: swapped the lora adapter ({path})"); }
+                    Err(e) => eprintln!("membrama: lora swap failed: {e}; keeping the current adapter"),
+                }
+            }
+        }
         let events = match handler.tick(&mut peer, &mut generator) { Ok(e) => e, Err(e) => fail(&e) };
         if let (Some(brain), Some(b)) = (brain.as_mut(), cfg.brain.as_ref()) {
             let mut model = TemplateModel { generator: &mut generator, max_new: b.max_new };

@@ -167,6 +167,9 @@ pub struct Brain {
 pub fn own_writer(ns: &str) -> String { format!("link:{ns}") }
 
 impl Brain {
+    /// Whether no step is in flight (so the adapter may be hot-swapped, e.g.).
+    pub fn idle(&self) -> bool { self.step.is_none() }
+
     pub fn new(cfg: BrainConfig, ns: &str) -> Brain {
         let mut brain = Brain {
             cfg, ns: ns.into(), writer: own_writer(ns), tools: tool_specs(), now: 0, subscribed: false, seeded: false, cursor: None, asks: 0, next_ask: None,
@@ -803,6 +806,8 @@ mod history_state_tests {
         c.load_state_json(&v).unwrap();
         assert_eq!(c.pinned, "D"); assert_eq!(c.summary, "S"); assert_eq!(c.carried, b.carried);
     }
+    #[test]
+    fn a_fresh_brain_is_idle() { assert!(Brain::new(cfg(None), "membrama").idle()); }
     #[test]
     fn cap_head_keeps_the_head_and_cap_tail_keeps_the_tail() {
         assert_eq!(cap_head("abc", 5), "abc"); assert_eq!(cap_tail("abc", 5), "abc");

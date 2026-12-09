@@ -54,6 +54,17 @@ impl<'m> Runner<'m> {
         Ok(())
     }
 
+    /// Loads the LoRA adapter at `path` and applies it to the live context, replacing the current one; resets the sequence (KV rebuilt with the new weights). Used to hot-swap the adapter between steps.
+    pub fn apply_lora_file(&mut self, path: &std::path::Path, scale: f32) -> Result<(), String> {
+        // SAFETY: `lora_adapter_init` takes `&mut LlamaModel` in the bindings, but llama.cpp's `llama_adapter_lora_init` only READS the model (architecture + tensors) to build the adapter; it does not mutate it. The context borrows the same model immutably, so a `*mut` is handed over for the initialization only and never written through.
+        let model_ptr = self.model as *const LlamaModel as *mut LlamaModel;
+        let mut adapter = unsafe { (*model_ptr).lora_adapter_init(path) }.map_err(|e| format!("lora adapter: {e:?}"))?;
+        self.ctx.lora_adapter_set(&mut adapter, scale).map_err(|e| format!("lora set: {e:?}"))?;
+        self.lora = Some(adapter);
+        self.reset();
+        Ok(())
+    }
+
     /// The model's own chat template (Jinja text), when the file has one.
     pub fn chat_template(&self) -> Option<String> { self.model.chat_template(None).ok()?.to_string().ok() }
 
@@ -206,6 +217,9 @@ impl<'m> EngineGenerator<'m> {
 
     /// Applies a corrective LoRA adapter to the model's context (see `Runner::set_lora`).
     pub fn set_lora(&mut self, adapter: LlamaLoraAdapter, scale: f32) -> Result<(), String> { self.runner.set_lora(adapter, scale) }
+
+    /// Hot-swaps the corrective adapter: loads `path` and applies it to the context between steps (see `Runner::apply_lora_file`).
+    pub fn reload_lora(&mut self, path: &std::path::Path, scale: f32) -> Result<(), String> { self.runner.apply_lora_file(path, scale) }
 
     /// How many banks are kept.
     pub fn bank_count(&self) -> usize { self.store.len() }
