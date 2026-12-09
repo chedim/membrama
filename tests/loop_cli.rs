@@ -22,15 +22,44 @@ fn without_the_flag_there_is_no_loop() {
 
 #[test]
 fn the_flag_turns_the_loop_on_with_the_owners_numbers() {
-    assert_eq!(parse(&with_loop(None)).unwrap().brain, Some(BrainConfig { delta_cap: 40, max_new: 512, max_rounds: 6, ask_every_ms: 250, start: Start::Head, history: false }));
+    assert_eq!(parse(&with_loop(None)).unwrap().brain, Some(BrainConfig { delta_cap: 40, max_new: 512, max_rounds: 6, ask_every_ms: 250, start: Start::Head, history: false, history_window: 0, history_state: None }));
+}
+
+fn with_history(window: &str) -> Vec<String> {
+    let mut a = with_loop(None);
+    a.push("--loop-history".into());
+    a.push("--loop-history-window".into());
+    a.push(window.into());
+    a
 }
 
 #[test]
 fn history_is_off_unless_asked_and_the_flag_turns_it_on() {
     assert!(!parse(&with_loop(None)).unwrap().brain.unwrap().history);
+    let b = parse(&with_history("3")).unwrap().brain.unwrap();
+    assert!(b.history);
+    assert_eq!(b.history_window, 3);
+}
+
+#[test]
+fn history_requires_its_window_and_a_window_without_history_is_refused() {
+    // --loop-history without --loop-history-window: the window is the owner's number, no default
     let mut a = with_loop(None);
     a.push("--loop-history".into());
-    assert!(parse(&a).unwrap().brain.unwrap().history);
+    assert!(parse(&a).unwrap_err().contains("--loop-history-window"));
+    // a window of 0 is meaningless
+    assert!(parse(&with_history("0")).unwrap_err().contains("at least 1"));
+    // --loop-history-window without --loop-history is refused, not ignored
+    let mut b = with_loop(None);
+    b.extend(["--loop-history-window".to_string(), "3".to_string()]);
+    assert!(parse(&b).unwrap_err().contains("--loop-history"));
+}
+
+#[test]
+fn history_can_save_its_window_to_a_state_file() {
+    let mut a = with_history("4");
+    a.extend(["--loop-state".to_string(), "/tmp/m.state".to_string()]);
+    assert_eq!(parse(&a).unwrap().brain.unwrap().history_state.as_deref(), Some("/tmp/m.state"));
 }
 
 #[test]

@@ -137,7 +137,7 @@ impl Model for Stub {
 fn calls(cs: Vec<(&str, J)>) -> Result<Reply, String> { Ok(Reply { text: String::new(), tool_calls: cs.into_iter().map(|(n, a)| ToolCall { name: n.into(), arguments: a }).collect() }) }
 fn user(m: &(Vec<J>, Vec<J>)) -> String { m.0.iter().find(|x| x["role"] == "user").map(|x| x["content"].as_str().unwrap_or("").to_string()).unwrap_or_default() }
 
-fn cfg() -> BrainConfig { BrainConfig { delta_cap: 50, max_new: 256, max_rounds: 4, ask_every_ms: 10, start: Start::Head, history: false } }
+fn cfg() -> BrainConfig { BrainConfig { delta_cap: 50, max_new: 256, max_rounds: 4, ask_every_ms: 10, start: Start::Head, history: false, history_window: 0, history_state: None } }
 
 struct Rig { sim: Sim, peer: Peer, brain: Brain, model: Stub, clock: u64 }
 impl Rig {
@@ -315,6 +315,25 @@ fn with_history_a_changed_doctrine_starts_a_new_window() {
     let (second, _) = &r.model.seen[1];
     assert_eq!(second[0]["content"], "second wording");
     assert_eq!(second.len(), 2, "a new doctrine drops the old window: doctrine + delta only: {second:?}");
+}
+
+#[test]
+fn with_history_the_window_folds_the_oldest_turns_into_a_summary() {
+    // history_window 3: after each step at most 3 turns are carried; the oldest scroll out into a summary system message (the cold tier)
+    let mut r = Rig::new("lh3", Some("D"), BrainConfig { history: true, history_window: 3, ..cfg() });
+    r.drive(4);
+    for i in 0..5 {
+        r.model.script.push_back(Ok(Reply { text: format!("answer {i}"), tool_calls: vec![] }));
+        r.sim.ext(&format!("Message:{i}"), "text", "x");
+        r.drive(8);
+    }
+    let (messages, _) = r.model.seen.last().unwrap();
+    let systems: Vec<&str> = messages.iter().filter(|m| m["role"] == "system").map(|m| m["content"].as_str().unwrap_or("")).collect();
+    assert_eq!(systems.len(), 2, "the doctrine and a summary of what scrolled out: {messages:?}");
+    assert_eq!(systems[0], "D");
+    assert!(systems[1].contains("Message:0"), "the oldest turn is in the summary: {systems:?}");
+    let non_system = messages.iter().filter(|m| m["role"] != "system").count();
+    assert!(non_system <= 4, "the window is bounded (history_window 3 + the new delta): {messages:?}");
 }
 
 #[test]

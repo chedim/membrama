@@ -31,6 +31,10 @@ pub struct BrainConfig {
     pub start: Start,
     /// Carry the conversation across steps — a constant window — instead of a fresh doctrine + delta each step. Off by default: the step is stateless.
     pub history: bool,
+    /// With `history`: the most turns (any role but the system) carried in full; the oldest fold into a summary (the cold tier). 0 means unbounded.
+    pub history_window: usize,
+    /// With `history`: a file to save the window to and restore it from, so a restart continues where it left off (a path; none = no snapshot).
+    pub history_state: Option<String>,
 }
 
 /// What the model said: its words and the tools it asked for.
@@ -137,8 +141,12 @@ pub struct Brain {
     /// the raw chat with the model, as `Loop:main.chat` shows it: every step's prompt, each reply as the model wrote it (thinking included), each call and its result; the oldest text goes first
     chat: String,
     published_chat: Option<String>,
-    /// `--loop-history`: the conversation carried across steps (OpenAI shape), so the model sees its prior turns (a constant window). Empty in the stateless mode.
-    conversation: Vec<J>,
+    /// `--loop-history`: the doctrine the carried window is pinned to (empty until the first step); a changed doctrine starts a new window.
+    pinned: String,
+    /// `--loop-history`: how the turns that scrolled out of `carried` read back — the oldest first, bounded (the cold tier).
+    summary: String,
+    /// `--loop-history`: the turns carried across steps (OpenAI messages, any role but the system), so the model sees its prior turns (a constant window). Empty in the stateless mode.
+    carried: Vec<J>,
 }
 
 /// The writer the seat records for a write this peer makes (`link:<namespace>`): the lines in the log with it are the loop's own.
@@ -146,10 +154,12 @@ pub fn own_writer(ns: &str) -> String { format!("link:{ns}") }
 
 impl Brain {
     pub fn new(cfg: BrainConfig, ns: &str) -> Brain {
-        Brain {
+        let mut brain = Brain {
             cfg, ns: ns.into(), writer: own_writer(ns), tools: tool_specs(), now: 0, subscribed: false, seeded: false, cursor: None, asks: 0, next_ask: None,
-            backlog: vec![], alarms: vec![], alarm_seq: 0, fired: vec![], inflight: HashMap::new(), answers: HashMap::new(), step: None, steps: 0, error: None, published_cursor: None, run: format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)), waiting: None, trail: vec![], published_trail: None, chat: String::new(), published_chat: None, conversation: vec![],
-        }
+            backlog: vec![], alarms: vec![], alarm_seq: 0, fired: vec![], inflight: HashMap::new(), answers: HashMap::new(), step: None, steps: 0, error: None, published_cursor: None, run: format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)), waiting: None, trail: vec![], published_trail: None, chat: String::new(), published_chat: None, pinned: String::new(), summary: String::new(), carried: vec![],
+        };
+        brain.load_state_from_disk();
+        brain
     }
 
     /// One turn: take the answers that came, connect (once), read the log, fire alarms, and run or continue a step. `events` are what the peer's `poll` returned.
@@ -307,11 +317,14 @@ impl Brain {
             }
             // the messages the step starts with: stateless (doctrine + this delta) by default, or with `--loop-history` the prior turns carried and this delta appended
             let messages = if self.cfg.history {
-                let same_doctrine = self.conversation.first().map(|m| m["role"] == "system" && m["content"].as_str() == Some(doctrine.as_str())).unwrap_or(false);
-                if !same_doctrine { self.conversation = vec![json!({"role": "system", "content": doctrine.clone()})]; }
-                let mut carried = self.conversation.clone();
-                carried.push(json!({"role": "user", "content": delta}));
-                carried
+                // a changed doctrine (or the first step) starts a new window: drop the carried turns and the summary
+                if self.pinned != doctrine { self.pinned = doctrine.clone(); self.carried.clear(); self.summary.clear(); }
+                let mut messages: Vec<J> = Vec::with_capacity(self.carried.len() + 3);
+                messages.push(json!({"role": "system", "content": doctrine.clone()}));
+                if !self.summary.is_empty() { messages.push(json!({"role": "system", "content": format!("Earlier context (a summary of the turns that scrolled out of the window):\n{}", self.summary)})); }
+                messages.extend(self.carried.iter().cloned());
+                messages.push(json!({"role": "user", "content": delta}));
+                messages
             } else {
                 vec![json!({"role": "system", "content": doctrine}), json!({"role": "user", "content": delta})]
             };
@@ -528,14 +541,21 @@ impl Brain {
     }
 
     fn finish(&mut self, peer: &mut Peer, said: Option<String>) -> Result<(), String> {
-        // `--loop-history`: carry this step's turns into the next (the conversation), with its answer as the final assistant turn
+        // `--loop-history`: carry this step's turns into the next (the constant window), with its answer as the final assistant turn
         if self.cfg.history {
-            if let Some(mut msgs) = self.step.as_ref().map(|s| s.messages.clone()) {
+            if let Some(msgs) = self.step.as_ref().map(|s| s.messages.clone()) {
+                let mut body: Vec<J> = msgs.into_iter().filter(|m| m["role"] != "system").collect();
                 if let Some(t) = &said {
-                    let already = msgs.last().map(|m| m["role"] == "assistant" && m["content"].as_str() == Some(t.as_str())).unwrap_or(false);
-                    if !t.is_empty() && !already { msgs.push(json!({"role": "assistant", "content": t})); }
+                    let already = body.last().map(|m| m["role"] == "assistant" && m["content"].as_str() == Some(t.as_str())).unwrap_or(false);
+                    if !t.is_empty() && !already { body.push(json!({"role": "assistant", "content": t})); }
                 }
-                self.conversation = msgs;
+                // bound the window: the oldest turns scroll out into the summary (the cold tier)
+                if self.cfg.history_window > 0 && body.len() > self.cfg.history_window {
+                    let overflow = body.len() - self.cfg.history_window;
+                    for m in body.drain(..overflow) { self.fold(&m); }
+                }
+                self.carried = body;
+                self.save_state();
             }
         }
         let failed = self.step.take().map(|s| s.failed).unwrap_or(false);
@@ -545,6 +565,52 @@ impl Brain {
         if let Some(t) = said { peer.publish(LOOP_ID, "said", &json!(live_tail(&strip_thinking(&t), peer.val_cap() as usize)))?; }   // without its thinking block; longer than the cell: its tail, as `live` does; a write that cannot fit must not end the loop
         if !failed && self.error.is_some() { self.error = None; peer.publish(LOOP_ID, "error", &J::Null)?; }
         Ok(())
+    }
+
+    /// Folds one turn that scrolled out of the window into the summary (the cold tier): a compact line per turn, the oldest first; the summary itself is bounded.
+    fn fold(&mut self, m: &J) {
+        let role = m["role"].as_str().unwrap_or("?");
+        let content = m["content"].as_str().unwrap_or("");
+        const LINE: usize = 240;
+        let mut line: String = format!("{role}: {content}");
+        if line.chars().count() > LINE { line = line.chars().take(LINE).collect(); line.push('…'); }
+        if !self.summary.is_empty() { self.summary.push('\n'); }
+        self.summary.push_str(&line);
+        const CAP: usize = 4000;
+        let chars = self.summary.chars().count();
+        if chars > CAP {
+            let tail: String = self.summary.chars().skip(chars - (CAP - 30)).collect();
+            self.summary = format!("[…earlier summary dropped]\n{tail}");
+        }
+    }
+
+    /// The carried window as data, for the snapshot: the doctrine it is pinned to, the summary and the turns.
+    fn state_json(&self) -> J {
+        json!({"v": 1, "pinned": self.pinned, "summary": self.summary, "carried": self.carried})
+    }
+
+    /// Reads a `state_json` value back (the system messages are rebuilt from the doctrine and the summary, so only the carried turns are taken).
+    fn load_state_json(&mut self, v: &J) -> Result<(), String> {
+        if let Some(p) = v["pinned"].as_str() { self.pinned = p.to_string(); }
+        if let Some(s) = v["summary"].as_str() { self.summary = s.to_string(); }
+        if let Some(c) = v["carried"].as_array() { self.carried = c.iter().filter(|m| m["role"] != "system").cloned().collect(); }
+        Ok(())
+    }
+
+    /// Writes the window to `--loop-state` (a temp file, then a rename, so a crash never leaves half of one). A failed write is ignored: a snapshot is a convenience, not the truth.
+    fn save_state(&self) {
+        if !self.cfg.history { return; }
+        let Some(path) = self.cfg.history_state.as_deref() else { return };
+        let tmp = format!("{path}.tmp");
+        if std::fs::write(&tmp, self.state_json().to_string()).is_ok() { let _ = std::fs::rename(&tmp, path); }
+    }
+
+    /// Restores the window from `--loop-state` at start (best effort: a missing or unreadable file starts empty, and a changed doctrine still resets it).
+    fn load_state_from_disk(&mut self) {
+        if !self.cfg.history { return; }
+        let Some(path) = self.cfg.history_state.as_deref() else { return };
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        if let Ok(v) = serde_json::from_str::<J>(&text) { let _ = self.load_state_json(&v); }
     }
 
     /// Runs a clifflet on the seat's runner (babyseat): writes its code to `membrane::Cliff:<ns>:<call id>`; the answer is `result` or `error` on that node.
@@ -643,4 +709,34 @@ fn message_eid(eid: &str) -> Option<String> {
     let at = eid.find(":message:")? + ":message:".len();
     let end = eid[at..].find(':').map_or(eid.len(), |i| at + i);
     (end > at).then(|| eid[..end].to_string())
+}
+
+#[cfg(test)]
+mod history_state_tests {
+    use super::*;
+    use serde_json::json;
+    fn cfg(state: Option<String>) -> BrainConfig {
+        BrainConfig { delta_cap: 1, max_new: 1, max_rounds: 1, ask_every_ms: 1, start: Start::Head, history: true, history_window: 4, history_state: state }
+    }
+    #[test]
+    fn a_window_round_trips_through_json() {
+        let mut b = Brain::new(cfg(None), "m");
+        b.pinned = "D".into(); b.summary = "S".into();
+        b.carried = vec![json!({"role": "user", "content": "x"}), json!({"role": "assistant", "content": "y"})];
+        let v = b.state_json();
+        let mut c = Brain::new(cfg(None), "m");
+        c.load_state_json(&v).unwrap();
+        assert_eq!(c.pinned, "D"); assert_eq!(c.summary, "S"); assert_eq!(c.carried, b.carried);
+    }
+    #[test]
+    fn the_window_saves_and_restores_from_the_state_file() {
+        let p = std::env::temp_dir().join(format!("membrama-state-{}.json", std::process::id())).to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&p);
+        let mut a = Brain::new(cfg(Some(p.clone())), "m");
+        a.pinned = "D".into(); a.summary = "S".into(); a.carried = vec![json!({"role": "user", "content": "x"})];
+        a.save_state();
+        let b = Brain::new(cfg(Some(p.clone())), "m");   // a fresh start: new() restores the file
+        assert_eq!(b.pinned, "D"); assert_eq!(b.summary, "S"); assert_eq!(b.carried, a.carried);
+        let _ = std::fs::remove_file(&p);
+    }
 }
