@@ -38,3 +38,19 @@ cp .membrane/membrama-adapter.prev.gguf  .membrane/membrama-adapter.gguf   # mem
   qwen2.5 base is refused by llama.cpp ("model arch and LoRA arch mismatch").
 - Data is what limits quality: the recorder captures every `run_cliff`/`read` with its exact c1f and
   the seat's result. More (and more varied) passing c1f → a better adapter. Mostly `read` so far.
+
+## Pass-rate eval (`tools/eval_pass_rate.py`)
+Generates a `read`/`run_cliff` call for held-out prompts with the base model and with the
+adapter, executes each on a **scratch** `cliffvm` seat (never the live one), and prints the
+pass-rate of each: the real "does it emit c1f that runs" gate.
+
+```sh
+N=8 MAXNEW=200 <venv>/bin/python tools/eval_pass_rate.py
+```
+
+Measured 2026-12-09 on the then-current data (46 pairs, mostly `read`, a 20-step adapter):
+**base = adapter = 0.00** — the model answered these prompts with prose, not an executable
+c1f, and the thin adapter did not change that. The harness works (the scratch seat executes:
+`1+1`→`2`); what limits it is data and training, not the metric. To make pass-rate move:
+render with the same tool set membrana uses (done), feed it many more `run_cliff` (real c1f)
+pairs, train longer, and gate promotions on this pass-rate (stricter than held-out loss).
