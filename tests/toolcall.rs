@@ -48,3 +48,11 @@ fn the_format_is_known_from_the_template_and_an_unknown_one_is_none() {
     assert_eq!(detect_format(QWEN3), Some(Format::Hermes));
     assert_eq!(detect_format("{% for m in messages %}{{ m.content }}{% endfor %}"), None);
 }
+
+#[test]
+fn a_redundant_outer_brace_and_surrounding_text_are_tolerated() {
+    let p = parse("<tool_call>\n{{\"name\": \"a\", \"arguments\": {\"x\": 1}}}\n</tool_call>", Format::Hermes).unwrap();
+    assert_eq!(p.tool_calls, vec![call("a", json!({"x": 1}))]);
+    let p = parse("<tool_call>sure: {\"name\": \"b\", \"arguments\": {}}</tool_call>", Format::Hermes).unwrap();
+    assert_eq!(p.tool_calls, vec![call("b", json!({}))]);
+}

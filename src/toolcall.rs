@@ -39,8 +39,31 @@ fn hermes(reply: &str) -> Result<Parsed, String> {
     Ok(Parsed { content: content.trim().to_string(), tool_calls: calls })
 }
 
+/// The first JSON object in `body` that parses: tolerates an extra wrapping brace (`{{...}}`) or text around it (some templates add them).
+fn first_object(body: &str) -> Option<Value> {
+    if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(body) { return Some(v); }
+    for (i, ch) in body.char_indices() {
+        if ch != '{' { continue; }
+        if let Some(sub) = balanced_from(body, i) { if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(sub) { return Some(v); } }
+    }
+    None
+}
+
+/// The balanced `{...}` starting at byte `start` (a `{`), counting braces outside strings and honouring escapes.
+fn balanced_from(s: &str, start: usize) -> Option<&str> {
+    let b = s.as_bytes();
+    let mut depth = 0i32; let mut in_str = false; let mut esc = false; let mut i = start;
+    while i < b.len() {
+        let c = b[i];
+        if in_str { if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { in_str = false; } }
+        else { match c { b'"' => in_str = true, b'{' => depth += 1, b'}' => { depth -= 1; if depth == 0 { return s.get(start..=i); } }, _ => {} } }
+        i += 1;
+    }
+    None
+}
+
 fn one(body: &str) -> Result<ToolCall, String> {
-    let v: Value = serde_json::from_str(body).map_err(|e| format!("tool_call is not JSON ({e}): {}", body.chars().take(80).collect::<String>()))?;
+    let v: Value = first_object(body).ok_or_else(|| format!("tool_call is not JSON: {}", body.chars().take(80).collect::<String>()))?;
     let name = v.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).ok_or_else(|| "tool_call has no name".to_string())?.to_string();
     let arguments = match v.get("arguments") {
         None | Some(Value::Null) => Value::Object(Default::default()),
