@@ -46,7 +46,7 @@ fn serve(cfg: Config) {
             if m.is_some() && m != lora_mtime && idle {
                 match generator.reload_lora(std::path::Path::new(path), cfg.lora_scale) {
                     Ok(()) => { lora_mtime = m; eprintln!("membrama: swapped the lora adapter ({path})"); }
-                    Err(e) => eprintln!("membrama: lora swap failed: {e}; keeping the current adapter"),
+                    Err(e) => { eprintln!("membrama: lora swap failed: {e}; keeping the current adapter"); lora_mtime = m; }   // record the failed version so it is not retried every tick
                 }
             }
         }
