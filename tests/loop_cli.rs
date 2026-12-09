@@ -22,7 +22,7 @@ fn without_the_flag_there_is_no_loop() {
 
 #[test]
 fn the_flag_turns_the_loop_on_with_the_owners_numbers() {
-    assert_eq!(parse(&with_loop(None)).unwrap().brain, Some(BrainConfig { delta_cap: 40, max_new: 512, max_rounds: 6, ask_every_ms: 250, start: Start::Head, history: false, history_window: 0, history_state: None }));
+    assert_eq!(parse(&with_loop(None)).unwrap().brain, Some(BrainConfig { delta_cap: 40, max_new: 512, max_rounds: 6, ask_every_ms: 250, start: Start::Head, history: false, history_window: 0, history_state: None, dataset: None }));
 }
 
 fn with_history(window: &str) -> Vec<String> {
@@ -92,4 +92,12 @@ fn loop_numbers_without_the_flag_are_refused_not_ignored() {
     let mut a = base();
     a.extend(["--loop-delta-cap".to_string(), "40".to_string()]);
     assert!(parse(&a).unwrap_err().contains("--loop"));
+}
+
+#[test]
+fn the_dataset_path_is_optional_and_parsed() {
+    assert_eq!(parse(&with_loop(None)).unwrap().brain.unwrap().dataset, None);
+    let mut a = with_loop(None);
+    a.extend(["--loop-dataset".into(), "/tmp/d.jsonl".into()]);
+    assert_eq!(parse(&a).unwrap().brain.unwrap().dataset.as_deref(), Some("/tmp/d.jsonl"));
 }

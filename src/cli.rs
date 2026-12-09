@@ -35,9 +35,9 @@ pub struct Config {
 /// Banks are on unless the limit says otherwise: the owner's choice (2026-11-18), and the measured limit (a bank is safe only alone in a prompt).
 pub const DEFAULT_MAX_BANKS: usize = 1;
 
-const LOOP_OPTS: [&str; 7] = ["--loop-delta-cap", "--loop-max-new", "--loop-max-rounds", "--loop-ask-ms", "--loop-start", "--loop-history-window", "--loop-state"];
+const LOOP_OPTS: [&str; 8] = ["--loop-delta-cap", "--loop-max-new", "--loop-max-rounds", "--loop-ask-ms", "--loop-start", "--loop-history-window", "--loop-state", "--loop-dataset"];
 
-const VALUED: [&str; 26] = ["--queue-bytes", "--window", "--stall-s", "--reassembly-bytes", "--token-file", "--peer", "--ns", "--model", "--n-ctx", "--slots", "--key-cap", "--val-cap", "--epoch", "--spins", "--depth", "--bank-cap", "--max-banks", "--lora", "--lora-scale", "--loop-delta-cap", "--loop-max-new", "--loop-max-rounds", "--loop-ask-ms", "--loop-start", "--loop-history-window", "--loop-state"];
+const VALUED: [&str; 27] = ["--queue-bytes", "--window", "--stall-s", "--reassembly-bytes", "--token-file", "--peer", "--ns", "--model", "--n-ctx", "--slots", "--key-cap", "--val-cap", "--epoch", "--spins", "--depth", "--bank-cap", "--max-banks", "--lora", "--lora-scale", "--loop-delta-cap", "--loop-max-new", "--loop-max-rounds", "--loop-ask-ms", "--loop-start", "--loop-history-window", "--loop-state", "--loop-dataset"];
 
 pub fn parse(args: &[String]) -> Result<Config, String> {
     let mut got: HashMap<&str, &str> = HashMap::new();
@@ -73,7 +73,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
             0
         };
         let history_state = got.get("--loop-state").map(|v| v.to_string());
-        Some(BrainConfig { delta_cap: num(&got, "--loop-delta-cap")?, max_new: num(&got, "--loop-max-new")?, max_rounds: num(&got, "--loop-max-rounds")?, ask_every_ms: num(&got, "--loop-ask-ms")?, start, history, history_window, history_state })
+        Some(BrainConfig { delta_cap: num(&got, "--loop-delta-cap")?, max_new: num(&got, "--loop-max-new")?, max_rounds: num(&got, "--loop-max-rounds")?, ask_every_ms: num(&got, "--loop-ask-ms")?, start, history, history_window, history_state, dataset: got.get("--loop-dataset").map(|v| v.to_string()) })
     } else if history {
         return Err("--loop-history is a setting of the loop, which --loop turns on".into());
     } else if let Some(o) = LOOP_OPTS.iter().find(|o| got.contains_key(**o)) {

@@ -35,6 +35,8 @@ pub struct BrainConfig {
     pub history_window: usize,
     /// With `history`: a file to save the window to and restore it from, so a restart continues where it left off (a path; none = no snapshot).
     pub history_state: Option<String>,
+    /// A JSONL file to append c1f pass/fail training pairs to (the local mind's `run_cliff`/`read` calls and their outcomes); none = no dataset.
+    pub dataset: Option<String>,
 }
 
 /// What the model said: its words and the tools it asked for.
@@ -117,7 +119,7 @@ struct Alarm { id: u64, at_ms: u64, note: String }
 enum Inflight { Write { id: String, prop: String }, System(String), Cliff, Quiet }
 
 /// A tool call of the current round: its result, or the id of the op that will bring it.
-enum Pend { Done(String), Wait { id: String, what: String }, Cliff { node: String, wid: String } }
+enum Pend { Done(String), Wait { id: String, what: String }, Cliff { node: String, wid: String, call: ToolCall, prompt: Vec<J> } }
 
 /// `slots`: for each pending call, the place of its entry in the trail.
 struct Step { messages: Vec<J>, round: usize, pending: Vec<Pend>, slots: Vec<usize>, failed: bool, wrote: Vec<(String, String)>, turns: Vec<(String, String, Vec<String>)>, call_ids: Vec<String>, issued: Vec<String> }
@@ -352,12 +354,13 @@ impl Brain {
 
     /// The current round's tool results, once every one has come: they go into the conversation and the model is called again.
     fn settle(&mut self, peer: &mut Peer, model: &mut dyn Model) -> Result<(), String> {
+        let dataset = self.cfg.dataset.clone();
         let Some(step) = &mut self.step else { return Ok(()) };
         let mut retire: Vec<String> = vec![];
         for p in step.pending.iter_mut() {
             match p {
                 Pend::Wait { id, .. } => { if let Some(t) = self.answers.remove(id.as_str()) { *p = Pend::Done(t); } }
-                Pend::Cliff { node, wid } => {
+                Pend::Cliff { node, wid, call, prompt } => {
                     let done = if let Some(t) = self.answers.remove(wid.as_str()) { Some((t, false)) } else {
                         match (peer.seen(node, "result")?, peer.seen(node, "error")?) {
                             (Seen::Live(v), _) => Some((match v { J::String(t) => t, other => other.to_string() }, true)),
@@ -366,7 +369,14 @@ impl Brain {
                             (_, Seen::Refused(why)) => Some((format!("error: the answer could not be read: {why}"), true)),
                         }
                     };
-                    if let Some((t, answered)) = done { if answered { retire.push(node.clone()); } *p = Pend::Done(t); }
+                    if let Some((t, answered)) = done {
+                        if let Some(path) = &dataset {
+                            let rec = json!({"messages": prompt, "call": {"name": call.name.clone(), "arguments": call.arguments.clone()}, "result": t.clone(), "pass": c1f_pass(&t)});
+                            append_jsonl(path, &rec);
+                        }
+                        if answered { retire.push(node.clone()); }
+                        *p = Pend::Done(t);
+                    }
                 }
                 _ => {}
             }
@@ -426,6 +436,7 @@ impl Brain {
             self.fail(peer, &format!("the step ended after {} rounds with the model still asking for tools; those calls were not run", self.cfg.max_rounds));
             return self.finish(peer, Some(reply.text));
         }
+        let prompt: Vec<J> = self.step.as_ref().map(|s| s.messages.clone()).unwrap_or_default();
         let calls: Vec<J> = reply.tool_calls.iter().enumerate().map(|(i, c)| json!({"id": self.call_id(round, i), "type": "function", "function": {"name": c.name, "arguments": c.arguments}})).collect();
         if let Some(step) = &mut self.step { step.messages.push(json!({"role": "assistant", "content": reply.text, "tool_calls": calls})); }
         let mut pending = Vec::new();
@@ -440,7 +451,7 @@ impl Brain {
                 self.show_call(peer, &self.call_id(round, i), c)?;
             }
             self.trail.push(json!({"step": no, "round": round, "tool": c.name, "args": c.arguments}));
-            pending.push(if skip { Pend::Done(SKIPPED.to_string()) } else { self.call(peer, c, &self.call_id(round, i))? });
+            pending.push(if skip { Pend::Done(SKIPPED.to_string()) } else { self.call(peer, c, &self.call_id(round, i), &prompt)? });
         }
         if let Some(step) = &mut self.step { step.pending = pending; step.slots = slots; step.call_ids.extend(call_ids); }
         self.record_results(peer)?;
@@ -649,16 +660,16 @@ impl Brain {
     }
 
     /// Runs a clifflet on the seat's runner (babyseat): writes its code to `membrane::Cliff:<ns>:<call id>`; the answer is `result` or `error` on that node.
-    fn start_cliff(&mut self, peer: &mut Peer, code: &str, call_id: &str) -> Result<Pend, String> {
+    fn start_cliff(&mut self, peer: &mut Peer, code: &str, call_id: &str, call: &ToolCall, prompt: &[J]) -> Result<Pend, String> {
         let node = format!("{CLIFF}{}:{call_id}", self.ns);
         peer.subscribe(Target::Id(node.clone()), None)?;
         let wid = peer.write(&node, "code", &json!(code))?;
         self.inflight.insert(wid.clone(), Inflight::Cliff);
-        Ok(Pend::Cliff { node, wid })
+        Ok(Pend::Cliff { node, wid, call: call.clone(), prompt: prompt.to_vec() })
     }
 
     /// Starts one tool call. A call that cannot be made says why, in words the model reads as the result.
-    fn call(&mut self, peer: &mut Peer, c: &ToolCall, call_id: &str) -> Result<Pend, String> {
+    fn call(&mut self, peer: &mut Peer, c: &ToolCall, call_id: &str, prompt: &[J]) -> Result<Pend, String> {
         let a = &c.arguments;
         let text = |k: &str| a.get(k).and_then(J::as_str).map(String::from);
         let missing = |k: &str| Ok(Pend::Done(format!("error: {} needs `{k}`", c.name)));
@@ -682,11 +693,11 @@ impl Brain {
                     return Ok(Pend::Done("error: read cannot take a node id or property with a single quote, a backslash or a control character (they are written inside quotes with no escape); use run_cliff with your own code".into()));
                 }
                 let entries: Vec<String> = props.iter().map(|p| format!("'{p}': prop('{id}', '{p}')")).collect();
-                self.start_cliff(peer, &format!("{{{}}}", entries.join(", ")), call_id)
+                self.start_cliff(peer, &format!("{{{}}}", entries.join(", ")), call_id, c, prompt)
             }
             "run_cliff" => {
                 let Some(code) = text("code") else { return missing("code") };
-                self.start_cliff(peer, &code, call_id)
+                self.start_cliff(peer, &code, call_id, c, prompt)
             }
             "alarm" => {
                 let Some(secs) = a.get("after_seconds").and_then(J::as_f64).filter(|s| *s >= 0.0) else { return missing("after_seconds") };
@@ -703,6 +714,17 @@ impl Brain {
             other => Ok(Pend::Done(format!("error: there is no tool named `{other}`; the tools are write, read, alarm and run_cliff"))),
         }
     }
+}
+
+/// Whether a c1f result is a pass: the seat answered a value, not an `error:`/`refused:`/"not run" (the training signal).
+fn c1f_pass(result: &str) -> bool {
+    !(result.starts_with("error") || result.starts_with("refused") || result.starts_with("not run"))
+}
+
+/// Appends one JSON record as a line of `path` (the dataset); a failed write is ignored, a dataset is a convenience.
+fn append_jsonl(path: &str, v: &J) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) { let _ = writeln!(f, "{v}"); }
 }
 
 /// The first `n` chars, its tail marked with `…` when cut (a banner fed to the memory loop must not fill its context).
@@ -769,7 +791,7 @@ mod history_state_tests {
     use super::*;
     use serde_json::json;
     fn cfg(state: Option<String>) -> BrainConfig {
-        BrainConfig { delta_cap: 1, max_new: 1, max_rounds: 1, ask_every_ms: 1, start: Start::Head, history: true, history_window: 4, history_state: state }
+        BrainConfig { delta_cap: 1, max_new: 1, max_rounds: 1, ask_every_ms: 1, start: Start::Head, history: true, history_window: 4, history_state: state, dataset: None }
     }
     #[test]
     fn a_window_round_trips_through_json() {

@@ -137,7 +137,7 @@ impl Model for Stub {
 fn calls(cs: Vec<(&str, J)>) -> Result<Reply, String> { Ok(Reply { text: String::new(), tool_calls: cs.into_iter().map(|(n, a)| ToolCall { name: n.into(), arguments: a }).collect() }) }
 fn user(m: &(Vec<J>, Vec<J>)) -> String { m.0.iter().find(|x| x["role"] == "user").map(|x| x["content"].as_str().unwrap_or("").to_string()).unwrap_or_default() }
 
-fn cfg() -> BrainConfig { BrainConfig { delta_cap: 50, max_new: 256, max_rounds: 4, ask_every_ms: 10, start: Start::Head, history: false, history_window: 0, history_state: None } }
+fn cfg() -> BrainConfig { BrainConfig { delta_cap: 50, max_new: 256, max_rounds: 4, ask_every_ms: 10, start: Start::Head, history: false, history_window: 0, history_state: None, dataset: None } }
 
 struct Rig { sim: Sim, peer: Peer, brain: Brain, model: Stub, clock: u64 }
 impl Rig {
@@ -1068,4 +1068,36 @@ fn an_unclosed_thinking_block_is_dropped_from_the_window() {
     r.drive(8);
     let recent = r.sim.written("Window:main", "recent");
     assert!(!recent.last().unwrap().to_string().contains("secret plan"), "an unclosed thinking block is dropped, not carried");
+}
+
+#[test]
+fn a_c1f_pass_and_fail_are_recorded_to_the_dataset() {
+    let path = std::env::temp_dir().join(format!("membrama-dataset-{}.jsonl", std::process::id()));
+    let p = path.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&p);
+    // PASS: the `read` tool's clifflet resolves to a value
+    {
+        let mut r = Rig::new("ds1", Some("D"), BrainConfig { dataset: Some(p.clone()), ..cfg() });
+        r.drive(4);
+        r.model.script.push_back(calls(vec![("read", json!({"id": "Message:7", "props": ["text"]}))]));
+        r.model.script.push_back(Ok(Reply { text: "done".into(), tool_calls: vec![] }));
+        r.sim.ext("Message:7", "text", "x");
+        r.drive(12);
+    }
+    let text = std::fs::read_to_string(&p).unwrap_or_default();
+    assert!(text.lines().any(|l| l.contains("\"name\":\"read\"") && l.contains("\"pass\":true")), "{text}");
+    // FAIL: the runner answers an error
+    let _ = std::fs::remove_file(&p);
+    {
+        let mut r = Rig::new("ds2", Some("D"), BrainConfig { dataset: Some(p.clone()), ..cfg() });
+        r.drive(4);
+        r.sim.cliff_error = Some("boom".into());
+        r.model.script.push_back(calls(vec![("read", json!({"id": "Message:7", "props": ["text"]}))]));
+        r.model.script.push_back(Ok(Reply { text: "done".into(), tool_calls: vec![] }));
+        r.sim.ext("Message:7", "text", "x");
+        r.drive(12);
+    }
+    let text = std::fs::read_to_string(&p).unwrap_or_default();
+    assert!(text.lines().any(|l| l.contains("\"pass\":false")), "the error is a fail record: {text}");
+    let _ = std::fs::remove_file(&p);
 }
