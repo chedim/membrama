@@ -337,6 +337,32 @@ fn with_history_the_window_folds_the_oldest_turns_into_a_summary() {
 }
 
 #[test]
+fn with_history_the_loop_publishes_the_window_to_the_seat_for_a_second_mind() {
+    let mut r = Rig::new("lw1", Some("D"), BrainConfig { history: true, history_window: 4, ..cfg() });
+    r.drive(4);
+    r.model.script.push_back(Ok(Reply { text: "answer one".into(), tool_calls: vec![] }));
+    r.sim.ext("Message:1", "text", "a");
+    r.drive(8);
+    let recent = r.sim.written("Window:main", "recent");
+    assert!(!recent.is_empty(), "the window is published to Window:main");
+    let last = recent.last().unwrap();
+    let lines: Vec<&str> = last.as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert!(lines.iter().any(|l| l.contains("answer one")), "the recent turns carry the answer: {lines:?}");
+    assert!(!r.sim.written("Window:main", "summary").is_empty(), "the summary is published");
+    assert!(!r.sim.written("Window:main", "at").is_empty(), "the stamp is published");
+}
+
+#[test]
+fn without_history_the_loop_publishes_no_window() {
+    let mut r = Rig::new("lw2", Some("D"), cfg());
+    r.drive(4);
+    r.model.script.push_back(Ok(Reply { text: "answer one".into(), tool_calls: vec![] }));
+    r.sim.ext("Message:1", "text", "a");
+    r.drive(8);
+    assert!(r.sim.written("Window:main", "summary").is_empty(), "no window without --loop-history");
+}
+
+#[test]
 fn history_before_the_loop_started_is_skipped_when_it_starts_at_the_head_and_read_when_it_starts_at_the_beginning() {
     let mut r = Rig::new("l8", Some("d"), cfg());
     r.sim.ext("Old:1", "text", "x"); r.sim.ext("Old:2", "text", "x");

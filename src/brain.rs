@@ -54,6 +54,8 @@ pub const DOCTRINE_ID: &str = "membrane::Doctrine:membrama";
 pub const DOCTRINE_DRAFT: &str = include_str!("brain/doctrine.md");
 /// The loop's own node in membrama's namespace: `cursor`, `steps`, `said` (the last words of a step) and `error` (what last went wrong, in plain words; null when the last step was clean).
 pub const LOOP_ID: &str = "membrama::Loop:main";
+/// With `--loop-history`: the seat's `Window:main` the loop keeps up to date with its bounded window (`summary`, `recent`, `at`), for a second mind to read. `membrane/packs/window.c1f` declares the class.
+pub const WINDOW_ID: &str = "Window:main";
 const ASK_ID: &str = "membrama::LogAsk:main";
 /// The seat's banners, read from their cells: the main one is `membrane::Banner:admin:main` (`text`), the others are `membrane::Banner:<name>` (their `text` shows their `words`).
 const BANNERS: &str = "membrane::Banner:";
@@ -556,6 +558,7 @@ impl Brain {
                 }
                 self.carried = body;
                 self.save_state();
+                self.publish_window(peer)?;
             }
         }
         let failed = self.step.take().map(|s| s.failed).unwrap_or(false);
@@ -613,6 +616,15 @@ impl Brain {
         if let Ok(v) = serde_json::from_str::<J>(&text) { let _ = self.load_state_json(&v); }
     }
 
+    /// Publishes the bounded window to the seat's `Window:main` (an outside write whose writer is `link:<ns>`, so a second mind reads it and this loop does not wake on it).
+    fn publish_window(&mut self, peer: &mut Peer) -> Result<(), String> {
+        let recent: Vec<String> = self.carried.iter().map(window_line).collect();
+        peer.write(WINDOW_ID, "summary", &json!(self.summary))?;
+        peer.write(WINDOW_ID, "recent", &json!(recent))?;
+        peer.write(WINDOW_ID, "at", &json!(self.now))?;
+        Ok(())
+    }
+
     /// Runs a clifflet on the seat's runner (babyseat): writes its code to `membrane::Cliff:<ns>:<call id>`; the answer is `result` or `error` on that node.
     fn start_cliff(&mut self, peer: &mut Peer, code: &str, call_id: &str) -> Result<Pend, String> {
         let node = format!("{CLIFF}{}:{call_id}", self.ns);
@@ -668,6 +680,15 @@ impl Brain {
             other => Ok(Pend::Done(format!("error: there is no tool named `{other}`; the tools are write, read, alarm and run_cliff"))),
         }
     }
+}
+
+/// One carried turn as a line of `Window:main.recent` (bounded: a long turn keeps its head).
+fn window_line(m: &J) -> String {
+    let role = m["role"].as_str().unwrap_or("?");
+    let content = m["content"].as_str().unwrap_or("");
+    let mut s: String = format!("{role}: {content}");
+    if s.chars().count() > 200 { s = s.chars().take(200).collect(); s.push('…'); }
+    s
 }
 
 /// What shows of the round's text so far in a cell of `cap` bytes (its JSON text, a bound on the cell's size): all of it, or its tail after a marker line.
