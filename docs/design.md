@@ -102,6 +102,8 @@ membrama also runs as a co-processor on its own clock: it is told what changed i
 
 The owner's numbers, none with a default: `--loop-delta-cap`, `--loop-max-new`, `--loop-max-rounds`, `--loop-ask-ms`, `--loop-start`.
 
+**A corrective adapter.** `--lora <path>` (with `--lora-scale <s>`, default 1.0) applies a LoRA adapter — extra low-rank weights trained to correct the model's outputs — to the qwen3-8B context at start (`llama_adapter_lora_init` + `llama_set_adapters_lora`); the sequence resets so the KV cache is rebuilt with the new weights. With no `--lora` the base model is unchanged. Hot-swapping a new adapter *between steps* is not built yet: `lora_adapter_init` takes `&mut LlamaModel` while the context borrows `&LlamaModel`, so it needs a runner-recreate refactor (and a trainer that turns the seat's c1f pass/fail into a converted GGUF-LoRA).
+
 Tests use a stub model and a fake seat (`tests/common`, the seat's end of the link, a LogView, a write gate that accepts or refuses). They prove the loop's own logic. They do not prove what a real model writes in answer to the doctrine, that the seat's real LogView and write gate behave as the fake does, or that the two packs load and run in the seat and the page.
 
 Not built: the model-authored filters (code the model writes to mute deltas), hosted models (claude, openai) as delegate tools, alarms that survive a restart (they live in this process), a model-call priority between the seat's turns and the loop.

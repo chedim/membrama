@@ -8,7 +8,7 @@ use llama_cpp_2::context::session::LlamaStateSeqFlags;
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::LlamaModel;
+use llama_cpp_2::model::{LlamaLoraAdapter, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use std::num::NonZeroU32;
@@ -26,6 +26,8 @@ pub struct Runner<'m> {
     decoded: usize,
     /// The tokens the live sequence holds, in order (prompt, then what was generated); `None` once a bank was spliced in, because a bank's tokens are not known here.
     live: Option<Vec<LlamaToken>>,
+    /// The corrective LoRA adapter applied to the context (extra weights); None is the base model. Kept here so it outlives the context that points at it.
+    lora: Option<LlamaLoraAdapter>,
 }
 
 fn e<T: std::fmt::Display>(what: &str) -> impl FnOnce(T) -> String + '_ { move |err| format!("{what}: {err}") }
@@ -34,7 +36,7 @@ impl<'m> Runner<'m> {
     pub fn new(model: &'m LlamaModel, backend: &LlamaBackend, n_ctx: u32) -> Result<Self, String> {
         let params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(n_ctx)).with_n_batch(n_ctx);
         let ctx = model.new_context(backend, params).map_err(e("context"))?;
-        Ok(Runner { model, ctx, n_batch: n_ctx as usize, pos: 0, decoded: 0, live: Some(Vec::new()) })
+        Ok(Runner { model, ctx, n_batch: n_ctx as usize, pos: 0, decoded: 0, live: Some(Vec::new()), lora: None })
     }
 
     /// Forgets the live sequence.
@@ -42,6 +44,14 @@ impl<'m> Runner<'m> {
         self.ctx.clear_kv_cache();
         self.pos = 0;
         self.live = Some(Vec::new());
+    }
+
+    /// Applies a corrective LoRA adapter (extra weights) to the live context and resets the sequence: the KV cache was built with the old weights.
+    pub fn set_lora(&mut self, mut adapter: LlamaLoraAdapter, scale: f32) -> Result<(), String> {
+        self.ctx.lora_adapter_set(&mut adapter, scale).map_err(|e| format!("lora adapter: {e:?}"))?;
+        self.lora = Some(adapter);
+        self.reset();
+        Ok(())
     }
 
     /// The model's own chat template (Jinja text), when the file has one.
@@ -193,6 +203,9 @@ impl<'m> EngineGenerator<'m> {
     pub fn new(runner: Runner<'m>, model_id: &str, cap: usize, max_banks: usize) -> Self {
         EngineGenerator { runner, store: BankStore::new(cap), model_id: model_id.to_string(), max_banks }
     }
+
+    /// Applies a corrective LoRA adapter to the model's context (see `Runner::set_lora`).
+    pub fn set_lora(&mut self, adapter: LlamaLoraAdapter, scale: f32) -> Result<(), String> { self.runner.set_lora(adapter, scale) }
 
     /// How many banks are kept.
     pub fn bank_count(&self) -> usize { self.store.len() }

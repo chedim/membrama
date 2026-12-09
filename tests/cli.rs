@@ -17,7 +17,7 @@ fn a_full_command_line_is_the_config() {
     assert_eq!(parse(&full()), Ok(Config {
         peer: "membrama".into(), ns: "membrama".into(), model: "/m/qwen3.gguf".into(), n_ctx: 2048,
         numbers: Numbers { slots: 256, key_cap: 128, val_cap: 4096, epoch: 1, spins: 1_000_000, depth: 32 },
-        bank_cap: 2_000_000_000, max_banks: 1, die_with_parent: true, token_file: None, brain: None, v2: None,
+        bank_cap: 2_000_000_000, max_banks: 1, die_with_parent: true, token_file: None, lora: None, lora_scale: 1.0, brain: None, v2: None,
     }));
 }
 
@@ -82,4 +82,14 @@ fn banks_are_on_by_default_with_the_measured_limit_of_one_and_zero_turns_them_of
     assert_eq!(parse(&without("--max-banks")).unwrap().max_banks, 1);
     let mut off = without("--max-banks"); off.push("--max-banks".into()); off.push("0".into());
     assert_eq!(parse(&off).unwrap().max_banks, 0);
+}
+
+#[test]
+fn a_lora_adapter_and_its_scale_are_optional() {
+    let c = parse(&full()).unwrap();
+    assert_eq!(c.lora, None); assert_eq!(c.lora_scale, 1.0);
+    let mut a = full();
+    a.extend(["--lora".into(), "/m/adapter.gguf".into(), "--lora-scale".into(), "0.5".into()]);
+    let c = parse(&a).unwrap();
+    assert_eq!(c.lora.as_deref(), Some("/m/adapter.gguf")); assert_eq!(c.lora_scale, 0.5);
 }

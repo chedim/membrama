@@ -19,6 +19,10 @@ pub struct Config {
     pub bank_cap: usize,
     /// The most entity parts of one request served from banks; 0 turns banks off. Defaults to 1.
     pub max_banks: usize,
+    /// A corrective LoRA adapter applied to the model (docs/design.md), or None for the base model. A path to a llama.cpp LoRA file.
+    pub lora: Option<String>,
+    /// The adapter's scale (1.0 is the strength it was trained at).
+    pub lora_scale: f32,
     /// End when the process that started this one is gone.
     pub die_with_parent: bool,
     /// The file holding the token the seat made for this peer (`<data dir>/peers/<name>.token`): the seat refuses a hello without one.
@@ -33,7 +37,7 @@ pub const DEFAULT_MAX_BANKS: usize = 1;
 
 const LOOP_OPTS: [&str; 7] = ["--loop-delta-cap", "--loop-max-new", "--loop-max-rounds", "--loop-ask-ms", "--loop-start", "--loop-history-window", "--loop-state"];
 
-const VALUED: [&str; 24] = ["--queue-bytes", "--window", "--stall-s", "--reassembly-bytes", "--token-file", "--peer", "--ns", "--model", "--n-ctx", "--slots", "--key-cap", "--val-cap", "--epoch", "--spins", "--depth", "--bank-cap", "--max-banks", "--loop-delta-cap", "--loop-max-new", "--loop-max-rounds", "--loop-ask-ms", "--loop-start", "--loop-history-window", "--loop-state"];
+const VALUED: [&str; 26] = ["--queue-bytes", "--window", "--stall-s", "--reassembly-bytes", "--token-file", "--peer", "--ns", "--model", "--n-ctx", "--slots", "--key-cap", "--val-cap", "--epoch", "--spins", "--depth", "--bank-cap", "--max-banks", "--lora", "--lora-scale", "--loop-delta-cap", "--loop-max-new", "--loop-max-rounds", "--loop-ask-ms", "--loop-start", "--loop-history-window", "--loop-state"];
 
 pub fn parse(args: &[String]) -> Result<Config, String> {
     let mut got: HashMap<&str, &str> = HashMap::new();
@@ -86,6 +90,9 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         peer: text("--peer")?, ns: text("--ns")?, model: text("--model")?, n_ctx: num(&got, "--n-ctx")?,
         numbers: Numbers { slots: num(&got, "--slots")?, key_cap: num(&got, "--key-cap")?, val_cap: num(&got, "--val-cap")?, epoch: num(&got, "--epoch")?, spins: num(&got, "--spins")?, depth: num(&got, "--depth")? },
         bank_cap: num(&got, "--bank-cap")?, max_banks: if got.contains_key("--max-banks") { num(&got, "--max-banks")? } else { DEFAULT_MAX_BANKS }, die_with_parent,
-        token_file: got.get("--token-file").map(|v| v.to_string()), brain, v2,
+        token_file: got.get("--token-file").map(|v| v.to_string()),
+        lora: got.get("--lora").map(|v| v.to_string()),
+        lora_scale: if got.contains_key("--lora-scale") { num(&got, "--lora-scale")? } else { 1.0 },
+        brain, v2,
     })
 }
