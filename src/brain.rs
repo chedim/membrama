@@ -374,8 +374,10 @@ impl Brain {
                     };
                     if let Some((t, answered)) = done {
                         if let Some(path) = &dataset {
-                            let rec = json!({"messages": prompt, "call": {"name": call.name.clone(), "arguments": call.arguments.clone()}, "result": t.clone(), "pass": c1f_pass(&t)});
-                            append_jsonl(path, &rec);
+                            if !c1f_junk(call, &t) {
+                                let rec = json!({"messages": prompt, "call": {"name": call.name.clone(), "arguments": call.arguments.clone()}, "result": t.clone(), "pass": c1f_pass(&t)});
+                                append_jsonl(path, &rec);
+                            }
                         }
                         if answered { retire.push(node.clone()); }
                         *p = Pend::Done(t);
@@ -724,6 +726,23 @@ fn c1f_pass(result: &str) -> bool {
     !(result.starts_with("error") || result.starts_with("refused") || result.starts_with("not run"))
 }
 
+/// Junk for training: evaluating a NODE REFERENCE (a `{"$ref": ...}` result) rather than a program, or a read that
+/// returned only nulls. Excluded from the dataset so the learner is not taught to scribble on reactor shell nodes.
+fn c1f_junk(call: &ToolCall, result: &str) -> bool {
+    let t = result.trim();
+    match call.name.as_str() {
+        "run_cliff" => t.starts_with('{') && t.contains("\"$ref\""),
+        "read" => {
+            if t == "null" { return true; }
+            if let Ok(v) = serde_json::from_str::<J>(t) {
+                if let Some(o) = v.as_object() { return !o.is_empty() && o.values().all(|x| x.is_null()); }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Appends one JSON record as a line of `path` (the dataset); a failed write is ignored, a dataset is a convenience.
 fn append_jsonl(path: &str, v: &J) {
     use std::io::Write;
@@ -808,6 +827,16 @@ mod history_state_tests {
     }
     #[test]
     fn a_fresh_brain_is_idle() { assert!(Brain::new(cfg(None), "membrama").idle()); }
+    #[test]
+    fn junk_c1f_is_excluded_a_node_ref_and_an_all_null_read() {
+        let rc = ToolCall { name: "run_cliff".into(), arguments: json!({"code": "react:sh1"}) };
+        assert!(c1f_junk(&rc, "{\"$ref\":\"react:sh1\"}"));
+        let rd = ToolCall { name: "read".into(), arguments: json!({"id": "X", "props": ["p"]}) };
+        assert!(c1f_junk(&rd, "{\"p\": null}"));
+        assert!(c1f_junk(&rd, "null"));
+        assert!(!c1f_junk(&rc, "2"), "a real value is not junk");
+        assert!(!c1f_junk(&rd, "{\"p\": \"hi\"}"), "a real read is not junk");
+    }
     #[test]
     fn cap_head_keeps_the_head_and_cap_tail_keeps_the_tail() {
         assert_eq!(cap_head("abc", 5), "abc"); assert_eq!(cap_tail("abc", 5), "abc");

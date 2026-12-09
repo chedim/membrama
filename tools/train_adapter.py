@@ -49,6 +49,23 @@ SEED      = int(env("SEED", "1"))
 PY        = env("PY", sys.executable)
 
 
+def is_junk(call, result):
+    """A $ref (a node reference run as "code") or an all-null read is not real work; keep it out of training/eval."""
+    name = call.get("name"); t = (result or "").strip()
+    if name == "run_cliff":
+        return t.startswith("{") and '"$ref"' in t
+    if name == "read":
+        if t == "null":
+            return True
+        try:
+            o = json.loads(t)
+            if isinstance(o, dict) and o and all(v is None for v in o.values()):
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def load_pairs():
     out = []
     for line in open(DATASET):
@@ -60,6 +77,8 @@ def load_pairs():
             continue
         call = r.get("call") or {}
         if call.get("name") not in ("read", "run_cliff") or call.get("arguments") is None:
+            continue
+        if is_junk(call, r.get("result")):
             continue
         msgs = [{"role": m.get("role"), "content": m.get("content") or ""} for m in r.get("messages", []) if m.get("role") in ("system", "user")]
         if msgs:

@@ -78,8 +78,11 @@ def to_code(call):
 
 
 def is_pass(res):
-    t = res.strip().lower()
-    return not (t.startswith("error") or t.startswith("refused") or t.startswith("not run") or t == "")
+    t = res.strip(); tl = t.lower()
+    if t == "" or tl.startswith(("error", "refused", "not run")): return False
+    if t.startswith("{") and '"$ref"' in t: return False   # a node reference run as "code", not a program
+    if t == "null": return False                            # nothing happened
+    return True
 
 
 def rate(model, tok, tasks, token):
