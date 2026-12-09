@@ -1025,3 +1025,47 @@ fn the_chat_keeps_earlier_steps_and_drops_the_oldest_text_first_when_the_cell_is
     assert!(!c.contains("answer-0-"), "the oldest went first");
 }
 
+
+#[test]
+fn a_huge_banner_is_capped_in_the_step() {
+    let mut r = Rig::new("bcap", Some("d"), cfg());
+    let big = "X".repeat(5000);
+    banners(&mut r, &big, &[]);
+    r.drive(6);
+    r.sim.ext("Message:1", "text", "x");
+    r.drive(8);
+    let u = user(&r.model.seen[0]);
+    let bstart = u.find("<banner>").unwrap();
+    let bend = u.find("</banner>").unwrap();
+    assert!(u[bstart..bend].chars().count() <= 420, "the banner is capped: {}", u[bstart..bend].chars().count());
+    assert!(u.contains('…'), "the cut is marked");
+}
+
+#[test]
+fn with_history_strips_thinking_from_the_carried_turns_and_the_recent_window() {
+    let mut r = Rig::new("lt1", Some("D"), BrainConfig { history: true, ..cfg() });
+    r.drive(4);
+    r.model.script.push_back(Ok(Reply { text: "\x3cthink\x3esecret plan\x3c/think\x3e visible answer".into(), tool_calls: vec![] }));
+    r.sim.ext("Message:1", "text", "x");
+    r.drive(8);
+    r.model.script.push_back(Ok(Reply { text: "ok".into(), tool_calls: vec![] }));
+    r.sim.ext("Message:2", "text", "y");
+    r.drive(8);
+    let (second, _) = &r.model.seen[1];
+    let asst: Vec<&str> = second.iter().filter(|m| m["role"] == "assistant").filter_map(|m| m["content"].as_str()).collect();
+    assert!(asst.iter().any(|c| c.contains("visible answer")), "{asst:?}");
+    assert!(!asst.iter().any(|c| c.contains("secret plan")), "thinking is stripped from the carried turn: {asst:?}");
+    let recent = r.sim.written("Window:main", "recent");
+    assert!(!recent.last().unwrap().to_string().contains("secret plan"), "the published recent strips thinking");
+}
+
+#[test]
+fn an_unclosed_thinking_block_is_dropped_from_the_window() {
+    let mut r = Rig::new("lt2", Some("D"), BrainConfig { history: true, ..cfg() });
+    r.drive(4);
+    r.model.script.push_back(Ok(Reply { text: "\x3cthink\x3esecret plan that never closes".into(), tool_calls: vec![] }));
+    r.sim.ext("Message:1", "text", "x");
+    r.drive(8);
+    let recent = r.sim.written("Window:main", "recent");
+    assert!(!recent.last().unwrap().to_string().contains("secret plan"), "an unclosed thinking block is dropped, not carried");
+}

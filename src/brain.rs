@@ -56,6 +56,12 @@ pub const DOCTRINE_DRAFT: &str = include_str!("brain/doctrine.md");
 pub const LOOP_ID: &str = "membrama::Loop:main";
 /// With `--loop-history`: the seat's `Window:main` the loop keeps up to date with its bounded window (`summary`, `recent`, `at`), for a second mind to read. `membrane/packs/window.c1f` declares the class.
 pub const WINDOW_ID: &str = "Window:main";
+/// The most banner text a step carries (the reactor's banner can be huge; the memory loop must fit its context). Only the head is kept.
+const BANNER_CAP: usize = 400;
+/// The most summary text `Window:main` carries (the reactor reads it every turn; the full summary stays in the snapshot). Only the tail is kept.
+const PUB_SUMMARY_CAP: usize = 1200;
+/// The most carried turns `Window:main.recent` shows (the newest).
+const PUB_RECENT: usize = 6;
 const ASK_ID: &str = "membrama::LogAsk:main";
 /// The seat's banners, read from their cells: the main one is `membrane::Banner:admin:main` (`text`), the others are `membrane::Banner:<name>` (their `text` shows their `words`).
 const BANNERS: &str = "membrane::Banner:";
@@ -77,7 +83,11 @@ pub fn guard_pack(ns: &str) -> String { fill(include_str!("brain/logguard.c1f"),
 
 /// The words a step ends with, as published: a leading `<think>...</think>` block is the model's own reasoning and is left out. Only the published `said` is cut; the conversation is not.
 pub fn strip_thinking(text: &str) -> String {
-    match text.trim_start().strip_prefix("<think>").and_then(|r| r.split_once("</think>")) { Some((_, rest)) => rest.trim().to_string(), None => text.to_string() }
+    match text.trim_start().strip_prefix("<think>") {
+        // a leading block with no close (a truncated reply) is all reasoning: drop it; a closed one keeps what follows
+        Some(rest) => rest.split_once("</think>").map(|(_, a)| a.trim().to_string()).unwrap_or_default(),
+        None => text.to_string(),
+    }
 }
 
 /// The tools of a step, as the model is shown them.
@@ -302,8 +312,11 @@ impl Brain {
                 Seen::Absent => { self.fail(peer, &format!("there is no doctrine on the seat ({DOCTRINE_ID}.text); a step waits for it")); return Ok(()); }
             };
             let mut delta = String::new();
-            let banner = self.banner(peer)?;
-            if !banner.is_empty() { delta.push_str(&format!("<banner>\n{banner}\n</banner>\n\n")); }
+            // the banner is the reactor's continuity and can be huge; the memory loop's window is its doctrine, its own turns and the change lines — it does not carry the banner
+            if !self.cfg.history {
+                let banner = cap_head(&self.banner(peer)?, BANNER_CAP);
+                if !banner.is_empty() { delta.push_str(&format!("<banner>\n{banner}\n</banner>\n\n")); }
+            }
             // the person's chat shows a step's calls under the turn of each chat message the step was shown (a line for the message's own `text` that is not the loop's)
             let mut turns: Vec<(String, String, Vec<String>)> = vec![];
             for r in self.backlog.iter().filter(|r| !r.own && r.prop == "text") {
@@ -551,6 +564,15 @@ impl Brain {
                     let already = body.last().map(|m| m["role"] == "assistant" && m["content"].as_str() == Some(t.as_str())).unwrap_or(false);
                     if !t.is_empty() && !already { body.push(json!({"role": "assistant", "content": t})); }
                 }
+                // the window is signal, not raw reasoning: each assistant turn keeps its visible answer (no ` thinking` block)
+                body = body.into_iter().filter_map(|mut m| {
+                    if m["role"] == "assistant" {
+                        let s = m["content"].as_str().map(strip_thinking).unwrap_or_default();
+                        if s.trim().is_empty() { return None; }   // a turn that was only reasoning (or cut inside it) is not carried
+                        m["content"] = json!(s);
+                    }
+                    Some(m)
+                }).collect();
                 // bound the window: the oldest turns scroll out into the summary (the cold tier)
                 if self.cfg.history_window > 0 && body.len() > self.cfg.history_window {
                     let overflow = body.len() - self.cfg.history_window;
@@ -618,8 +640,9 @@ impl Brain {
 
     /// Publishes the bounded window to the seat's `Window:main` (an outside write whose writer is `link:<ns>`, so a second mind reads it and this loop does not wake on it).
     fn publish_window(&mut self, peer: &mut Peer) -> Result<(), String> {
-        let recent: Vec<String> = self.carried.iter().map(window_line).collect();
-        peer.write(WINDOW_ID, "summary", &json!(self.summary))?;
+        let summary = cap_tail(&self.summary, PUB_SUMMARY_CAP);
+        let recent: Vec<String> = self.carried.iter().rev().take(PUB_RECENT).rev().map(window_line).collect();
+        peer.write(WINDOW_ID, "summary", &json!(summary))?;
         peer.write(WINDOW_ID, "recent", &json!(recent))?;
         peer.write(WINDOW_ID, "at", &json!(self.now))?;
         Ok(())
@@ -682,6 +705,15 @@ impl Brain {
     }
 }
 
+/// The first `n` chars, its tail marked with `…` when cut (a banner fed to the memory loop must not fill its context).
+fn cap_head(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { let mut t: String = s.chars().take(n.saturating_sub(1)).collect(); t.push('…'); t }
+}
+/// The last `n` chars, its head marked with `…` when cut (the newest part of a summary is the news).
+fn cap_tail(s: &str, n: usize) -> String {
+    let c = s.chars().count();
+    if c <= n { s.to_string() } else { let mut t: String = s.chars().skip(c - (n.saturating_sub(1))).collect(); t.insert(0, '…'); t }
+}
 /// One carried turn as a line of `Window:main.recent` (bounded: a long turn keeps its head).
 fn window_line(m: &J) -> String {
     let role = m["role"].as_str().unwrap_or("?");
@@ -748,6 +780,12 @@ mod history_state_tests {
         let mut c = Brain::new(cfg(None), "m");
         c.load_state_json(&v).unwrap();
         assert_eq!(c.pinned, "D"); assert_eq!(c.summary, "S"); assert_eq!(c.carried, b.carried);
+    }
+    #[test]
+    fn cap_head_keeps_the_head_and_cap_tail_keeps_the_tail() {
+        assert_eq!(cap_head("abc", 5), "abc"); assert_eq!(cap_tail("abc", 5), "abc");
+        assert!(cap_head("abcdef", 4).ends_with('…') && cap_head("abcdef", 4).chars().count() == 4);
+        assert!(cap_tail("abcdef", 4).starts_with('…') && cap_tail("abcdef", 4).chars().count() == 4);
     }
     #[test]
     fn the_window_saves_and_restores_from_the_state_file() {
