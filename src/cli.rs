@@ -39,11 +39,13 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
     let mut got: HashMap<&str, &str> = HashMap::new();
     let mut die_with_parent = false;
     let mut looping = false;
+    let mut history = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         if a == "--die-with-parent" { die_with_parent = true; i += 1; continue; }
         if a == "--loop" { looping = true; i += 1; continue; }
+        if a == "--loop-history" { history = true; i += 1; continue; }
         let Some(opt) = VALUED.iter().find(|o| **o == a) else { return Err(format!("unknown option {a}")) };
         let Some(v) = args.get(i + 1) else { return Err(format!("{opt} needs a value")) };
         got.insert(opt, v);
@@ -56,7 +58,9 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
     }
     let brain = if looping {
         let start = match text("--loop-start")?.as_str() { "head" => Start::Head, "beginning" => Start::Beginning, other => return Err(format!("--loop-start: {other:?} is not head or beginning")) };
-        Some(BrainConfig { delta_cap: num(&got, "--loop-delta-cap")?, max_new: num(&got, "--loop-max-new")?, max_rounds: num(&got, "--loop-max-rounds")?, ask_every_ms: num(&got, "--loop-ask-ms")?, start })
+        Some(BrainConfig { delta_cap: num(&got, "--loop-delta-cap")?, max_new: num(&got, "--loop-max-new")?, max_rounds: num(&got, "--loop-max-rounds")?, ask_every_ms: num(&got, "--loop-ask-ms")?, start, history })
+    } else if history {
+        return Err("--loop-history is a setting of the loop, which --loop turns on".into());
     } else if let Some(o) = LOOP_OPTS.iter().find(|o| got.contains_key(**o)) {
         return Err(format!("{o} is a number of the loop, which --loop turns on"));
     } else { None };

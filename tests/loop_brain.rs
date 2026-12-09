@@ -137,7 +137,7 @@ impl Model for Stub {
 fn calls(cs: Vec<(&str, J)>) -> Result<Reply, String> { Ok(Reply { text: String::new(), tool_calls: cs.into_iter().map(|(n, a)| ToolCall { name: n.into(), arguments: a }).collect() }) }
 fn user(m: &(Vec<J>, Vec<J>)) -> String { m.0.iter().find(|x| x["role"] == "user").map(|x| x["content"].as_str().unwrap_or("").to_string()).unwrap_or_default() }
 
-fn cfg() -> BrainConfig { BrainConfig { delta_cap: 50, max_new: 256, max_rounds: 4, ask_every_ms: 10, start: Start::Head } }
+fn cfg() -> BrainConfig { BrainConfig { delta_cap: 50, max_new: 256, max_rounds: 4, ask_every_ms: 10, start: Start::Head, history: false } }
 
 struct Rig { sim: Sim, peer: Peer, brain: Brain, model: Stub, clock: u64 }
 impl Rig {
@@ -276,6 +276,45 @@ fn the_step_is_stateless_and_the_doctrine_is_read_from_the_seat_each_time() {
     assert_eq!(second.0.len(), 2, "doctrine + delta, no history: {:?}", second.0);
     assert_eq!(second.0[0]["content"], "second wording");
     assert!(!user(second).contains("Message:1"), "the first step's delta is not repeated");
+}
+
+#[test]
+fn with_history_the_step_carries_the_prior_turns_and_appends_the_new_delta() {
+    // `--loop-history`: a constant window — the model sees its own prior turn and answer, not just doctrine + delta
+    let mut r = Rig::new("lh1", Some("D"), BrainConfig { history: true, ..cfg() });
+    r.drive(4);
+    r.model.script.push_back(Ok(Reply { text: "answer one".into(), tool_calls: vec![] }));
+    r.sim.ext("Message:1", "text", "a");
+    r.drive(8);
+    assert_eq!(r.model.seen.len(), 1, "the first step ran");
+    r.model.script.push_back(Ok(Reply { text: "answer two".into(), tool_calls: vec![] }));
+    r.sim.ext("Message:2", "text", "b");
+    r.drive(8);
+    assert_eq!(r.model.seen.len(), 2, "the second step ran");
+    let (second, _) = &r.model.seen[1];
+    // one pinned system (the doctrine), then the carried user turn, the carried answer, and the new user delta
+    assert_eq!(second.iter().filter(|m| m["role"] == "system").count(), 1, "one system message: {second:?}");
+    assert_eq!(second[0]["content"], "D", "the system is the doctrine: {second:?}");
+    let has = |role: &str, text: &str| second.iter().any(|m| m["role"] == role && m["content"].as_str().map_or(false, |c| c.contains(text)));
+    assert!(has("user", "Message:1"), "the prior user turn is carried: {second:?}");
+    assert!(has("assistant", "answer one"), "the prior answer is carried: {second:?}");
+    assert!(has("user", "Message:2"), "the new delta is appended: {second:?}");
+}
+
+#[test]
+fn with_history_a_changed_doctrine_starts_a_new_window() {
+    let mut r = Rig::new("lh2", Some("first wording"), BrainConfig { history: true, ..cfg() });
+    r.drive(4);
+    r.model.script.push_back(Ok(Reply { text: "one".into(), tool_calls: vec![] }));
+    r.sim.ext("Message:1", "text", "a");
+    r.drive(8);
+    r.sim.set_node(DOCTRINE_ID, "text", json!("second wording"));
+    r.model.script.push_back(Ok(Reply { text: "two".into(), tool_calls: vec![] }));
+    r.sim.ext("Message:2", "text", "b");
+    r.drive(8);
+    let (second, _) = &r.model.seen[1];
+    assert_eq!(second[0]["content"], "second wording");
+    assert_eq!(second.len(), 2, "a new doctrine drops the old window: doctrine + delta only: {second:?}");
 }
 
 #[test]

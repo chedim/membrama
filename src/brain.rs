@@ -29,6 +29,8 @@ pub struct BrainConfig {
     /// How often the loop asks the seat for the log, in milliseconds (the seat caches an answer by its arguments, so a new ask is how a new line shows).
     pub ask_every_ms: u64,
     pub start: Start,
+    /// Carry the conversation across steps — a constant window — instead of a fresh doctrine + delta each step. Off by default: the step is stateless.
+    pub history: bool,
 }
 
 /// What the model said: its words and the tools it asked for.
@@ -135,6 +137,8 @@ pub struct Brain {
     /// the raw chat with the model, as `Loop:main.chat` shows it: every step's prompt, each reply as the model wrote it (thinking included), each call and its result; the oldest text goes first
     chat: String,
     published_chat: Option<String>,
+    /// `--loop-history`: the conversation carried across steps (OpenAI shape), so the model sees its prior turns (a constant window). Empty in the stateless mode.
+    conversation: Vec<J>,
 }
 
 /// The writer the seat records for a write this peer makes (`link:<namespace>`): the lines in the log with it are the loop's own.
@@ -144,7 +148,7 @@ impl Brain {
     pub fn new(cfg: BrainConfig, ns: &str) -> Brain {
         Brain {
             cfg, ns: ns.into(), writer: own_writer(ns), tools: tool_specs(), now: 0, subscribed: false, seeded: false, cursor: None, asks: 0, next_ask: None,
-            backlog: vec![], alarms: vec![], alarm_seq: 0, fired: vec![], inflight: HashMap::new(), answers: HashMap::new(), step: None, steps: 0, error: None, published_cursor: None, run: format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)), waiting: None, trail: vec![], published_trail: None, chat: String::new(), published_chat: None,
+            backlog: vec![], alarms: vec![], alarm_seq: 0, fired: vec![], inflight: HashMap::new(), answers: HashMap::new(), step: None, steps: 0, error: None, published_cursor: None, run: format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)), waiting: None, trail: vec![], published_trail: None, chat: String::new(), published_chat: None, conversation: vec![],
         }
     }
 
@@ -301,7 +305,17 @@ impl Brain {
                 delta.push_str("Alarms that went off:\n");
                 for (id, note) in self.fired.drain(..) { delta.push_str(&format!("alarm {id}: {note}\n")); }
             }
-            self.step = Some(Step { messages: vec![json!({"role": "system", "content": doctrine}), json!({"role": "user", "content": delta})], round: 0, pending: vec![], slots: vec![], failed: false, wrote: vec![], turns, call_ids: vec![], issued: vec![] });
+            // the messages the step starts with: stateless (doctrine + this delta) by default, or with `--loop-history` the prior turns carried and this delta appended
+            let messages = if self.cfg.history {
+                let same_doctrine = self.conversation.first().map(|m| m["role"] == "system" && m["content"].as_str() == Some(doctrine.as_str())).unwrap_or(false);
+                if !same_doctrine { self.conversation = vec![json!({"role": "system", "content": doctrine.clone()})]; }
+                let mut carried = self.conversation.clone();
+                carried.push(json!({"role": "user", "content": delta}));
+                carried
+            } else {
+                vec![json!({"role": "system", "content": doctrine}), json!({"role": "user", "content": delta})]
+            };
+            self.step = Some(Step { messages, round: 0, pending: vec![], slots: vec![], failed: false, wrote: vec![], turns, call_ids: vec![], issued: vec![] });
             self.trail.clear();
             return self.round(peer, model);
         }
@@ -514,6 +528,16 @@ impl Brain {
     }
 
     fn finish(&mut self, peer: &mut Peer, said: Option<String>) -> Result<(), String> {
+        // `--loop-history`: carry this step's turns into the next (the conversation), with its answer as the final assistant turn
+        if self.cfg.history {
+            if let Some(mut msgs) = self.step.as_ref().map(|s| s.messages.clone()) {
+                if let Some(t) = &said {
+                    let already = msgs.last().map(|m| m["role"] == "assistant" && m["content"].as_str() == Some(t.as_str())).unwrap_or(false);
+                    if !t.is_empty() && !already { msgs.push(json!({"role": "assistant", "content": t})); }
+                }
+                self.conversation = msgs;
+            }
+        }
         let failed = self.step.take().map(|s| s.failed).unwrap_or(false);
         self.show_waiting(peer)?;
         self.steps += 1;

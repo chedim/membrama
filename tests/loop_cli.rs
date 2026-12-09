@@ -22,7 +22,22 @@ fn without_the_flag_there_is_no_loop() {
 
 #[test]
 fn the_flag_turns_the_loop_on_with_the_owners_numbers() {
-    assert_eq!(parse(&with_loop(None)).unwrap().brain, Some(BrainConfig { delta_cap: 40, max_new: 512, max_rounds: 6, ask_every_ms: 250, start: Start::Head }));
+    assert_eq!(parse(&with_loop(None)).unwrap().brain, Some(BrainConfig { delta_cap: 40, max_new: 512, max_rounds: 6, ask_every_ms: 250, start: Start::Head, history: false }));
+}
+
+#[test]
+fn history_is_off_unless_asked_and_the_flag_turns_it_on() {
+    assert!(!parse(&with_loop(None)).unwrap().brain.unwrap().history);
+    let mut a = with_loop(None);
+    a.push("--loop-history".into());
+    assert!(parse(&a).unwrap().brain.unwrap().history);
+}
+
+#[test]
+fn loop_history_without_the_flag_is_refused_not_ignored() {
+    let mut a = base();
+    a.push("--loop-history".into());
+    assert!(parse(&a).unwrap_err().contains("--loop"));
 }
 
 #[test]
