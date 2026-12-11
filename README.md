@@ -1,2 +1,2 @@
 # membrama
-Graphlink + llama.cpp + membrane memory injector
+Graphlink + reactor + llama.cpp + membrane memory injector
