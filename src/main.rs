@@ -18,8 +18,11 @@ fn serve(cfg: Config) {
     let parent = if cfg.die_with_parent {
         std::env::var("GRAPHLINK_PARENT").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or_else(std::os::unix::process::parent_id)
     } else { 0 };
-    let mut peer = Peer::attach_with(&cfg.peer, &cfg.ns, &cfg.numbers, cfg.v2).unwrap_or_else(|e| fail(&format!("cannot attach the seat's regions: {e}")));
-    if let Some(path) = &cfg.token_file {
+    let mut peer = match &cfg.listen {
+        Some(l) => Peer::listen(&cfg.ns, l, cfg.numbers.val_cap).unwrap_or_else(|e| fail(&e)),   // the token file is the listener's own option
+        None => Peer::attach_with(&cfg.peer, &cfg.ns, &cfg.numbers, cfg.v2).unwrap_or_else(|e| fail(&format!("cannot attach the seat's regions: {e}"))),
+    };
+    if let (None, Some(path)) = (&cfg.listen, &cfg.token_file) {
         let token = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("cannot read the token file {path}: {e}")));
         peer = peer.with_token(token.trim().to_string());   // the token is never printed
     }
@@ -37,7 +40,7 @@ fn serve(cfg: Config) {
     let mut brain = cfg.brain.clone().map(|b| Brain::new(b, &cfg.ns));
     let mut lora_mtime = cfg.lora.as_ref().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok());
     let started = std::time::Instant::now();
-    eprintln!("membrama: serving {} as {} (model {})", cfg.peer, cfg.ns, cfg.model);
+    eprintln!("membrama: serving {} as {} (model {})", cfg.listen.as_ref().map_or(cfg.peer.as_str(), |l| l.addr.as_str()), cfg.ns, cfg.model);
     loop {
         // hot-swap the corrective adapter between steps: when its file changed and no step is in flight, load the new weights and reset the KV
         if let Some(path) = &cfg.lora {
@@ -65,6 +68,6 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("serve") => serve(parse(&args[1..]).unwrap_or_else(|e| fail(&e))),
-        _ => fail("usage: membrama serve --peer <name> --ns <namespace> --model <gguf> --n-ctx <n> --slots <n> --key-cap <n> --val-cap <n> --epoch <n> --spins <n> --depth <n> --bank-cap <bytes> [--max-banks <n>] [--token-file <path>] [--die-with-parent] [--queue-bytes <bytes> --window <n> --stall-s <seconds> --reassembly-bytes <bytes>] [--lora <path> [--lora-scale <s>]] [--loop --loop-delta-cap <n> --loop-max-new <n> --loop-max-rounds <n> --loop-ask-ms <n> --loop-start head|beginning [--loop-history --loop-history-window <n> --loop-state <path>]]"),
+        _ => fail("usage: membrama serve (--peer <name> | --listen <addr> [--tls-dir <dir> [--tls-san <name>]...] [--secret-file <path>]) --ns <namespace> --model <gguf> --n-ctx <n> --val-cap <n> [--slots <n> --key-cap <n> --epoch <n> --spins <n> --depth <n> (not with --listen)] --bank-cap <bytes> [--max-banks <n>] [--token-file <path>] [--die-with-parent] [--queue-bytes <bytes> --window <n> --stall-s <seconds> --reassembly-bytes <bytes>] [--lora <path> [--lora-scale <s>]] [--loop --loop-delta-cap <n> --loop-max-new <n> --loop-max-rounds <n> --loop-ask-ms <n> --loop-start head|beginning [--loop-history --loop-history-window <n> --loop-state <path>]]"),
     }
 }

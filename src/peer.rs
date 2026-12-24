@@ -6,6 +6,7 @@ use graphlink_core::frame::{Op, QueryBy, Target, ValBody, V2, VERSION};
 use graphlink_core::replica::{ReaderLimits, Replica};
 use graphlink_core::link::{Event, Link, Me};
 use graphlink_core::transport::Transport;
+use graphlink_net::owner::{Listen, Owner, TcpOwner};
 use graphlink_shm::cells::{CellState, Cells, CellsReader, Reclaim};
 use graphlink_shm::v2::{Side, V2Params};
 use graphlink_shm::Shm;
@@ -21,7 +22,12 @@ pub enum Seen { Live(J), Absent, Refused(String) }
 pub struct Numbers { pub slots: u64, pub key_cap: u32, pub val_cap: u32, pub epoch: u64, pub spins: u64, pub depth: usize }
 
 pub struct Peer {
-    ctl: Shm,
+    /// the control rings; None over TCP (`Peer::listen`), where `tcp` is the link
+    ctl: Option<Shm>,
+    /// the TCP side (docs/design.md "Over TCP"): one link per connection, held by the owner; `link` above is unused then
+    tcp: Option<TcpOwner>,
+    /// the connections `tcp` had when the state was last emptied
+    conn_seen: u64,
     link: Link,
     own: Option<Cells>,
     seat: Option<CellsReader>,
@@ -44,6 +50,8 @@ pub struct Peer {
     asked: u64,
 }
 
+const SHM: &str = "a shared-memory peer has its control rings";
+
 /// A cell's key: the node id, U+0001, the prop (`docs/graph-link.md`).
 fn cell_key(eid: &str, prop: &str) -> String { format!("{eid}\u{1}{prop}") }
 
@@ -55,14 +63,14 @@ impl Peer {
     pub fn attach(name: &str, ns: &str, n: &Numbers) -> Result<Peer, String> { Self::attach_with(name, ns, n, None) }
 
     pub fn attach_with(name: &str, ns: &str, n: &Numbers, v2: Option<V2Params>) -> Result<Peer, String> {
-        let ctl = Shm::attach(format!("/gl-{name}-ctl"))?;
+        let ctl = Some(Shm::attach(format!("/gl-{name}-ctl"))?);
         let (own, seat) = if v2.is_none() {
             let _ = graphlink_shm::remove_region(&format!("/gl-{name}-pc"));
             (Some(Cells::create(format!("/gl-{name}-pc"), n.slots, n.key_cap, n.val_cap, n.epoch)?), Some(CellsReader::attach(format!("/gl-{name}-sc"))?))
         } else { (None, None) };
         let mut link = Link::new(Me { ns: ns.into(), build: format!("membrama {}", env!("CARGO_PKG_VERSION")), epoch: n.epoch as f64, support: vec![VERSION], initiator: false });
         if v2.is_some() { link.offer(vec![VERSION, V2]); }
-        Ok(Peer { ctl, link, own, seat, name: name.into(), numbers: n.clone(), params: v2, side: None, replica: None, existence: HashMap::new(), deferred: Vec::new(), fault: None, revs: HashMap::new(), nodes: HashSet::new(), reclaim: Reclaim::new(), hello_sent: false, spins: n.spins, depth: n.depth, val_cap: n.val_cap, asked: 0 })
+        Ok(Peer { ctl, tcp: None, conn_seen: 0, link, own, seat, name: name.into(), numbers: n.clone(), params: v2, side: None, replica: None, existence: HashMap::new(), deferred: Vec::new(), fault: None, revs: HashMap::new(), nodes: HashSet::new(), reclaim: Reclaim::new(), hello_sent: false, spins: n.spins, depth: n.depth, val_cap: n.val_cap, asked: 0 })
     }
 
     fn fallback(&mut self) -> Result<(), String> {
@@ -91,6 +99,12 @@ impl Peer {
     pub fn take_deferred(&mut self) -> Vec<Event> { std::mem::take(&mut self.deferred) }
 
     pub fn pump_during_generation(&mut self) -> Result<(), String> {
+        if self.tcp.is_some() {
+            // what was written so far goes out now (a reply streams), and the seat's `abort` is read
+            let events = self.poll_tcp()?;
+            self.deferred.extend(events);
+            return self.tcp.as_mut().expect("a TCP peer has its owner").after(0);
+        }
         if self.side.is_some() {
             let events = self.poll_now()?;
             self.deferred.extend(events);
@@ -99,20 +113,21 @@ impl Peer {
     }
 
     fn poll_now(&mut self) -> Result<Vec<Event>, String> {
+        if self.tcp.is_some() { return self.poll_tcp(); }
         if let Some(e) = &self.fault { return Err(e.clone()); }
         let mut events = Vec::new();
         let mut took = false;
-        while let Some(frame) = self.ctl.recv().map_err(|e| format!("the control rings: {e:?}"))? {
+        while let Some(frame) = self.ctl.as_mut().expect(SHM).recv().map_err(|e| format!("the control rings: {e:?}"))? {
             took |= !frame.ops.is_empty();
             let (evs, reply) = self.link.receive(frame);
-            if let Some(r) = reply { self.ctl.send(&r).map_err(|e| format!("the control rings: {e:?}"))?; }
+            if let Some(r) = reply { self.ctl.as_mut().expect(SHM).send(&r).map_err(|e| format!("the control rings: {e:?}"))?; }
             if !self.hello_sent && evs.iter().any(|e| matches!(e, Event::Opened { .. })) {
                 let hello = self.link.open();
-                self.ctl.send(&hello).map_err(|e| format!("the control rings: {e:?}"))?;
+                self.ctl.as_mut().expect(SHM).send(&hello).map_err(|e| format!("the control rings: {e:?}"))?;
                 self.hello_sent = true;
                 if self.link.version() == V2 {
                     let p = self.params.ok_or("version 2 was not offered")?;
-                    self.side = Some(Side::new(p, self.ctl.frame_limit(), V2, 0.0));
+                    self.side = Some(Side::new(p, self.ctl.as_mut().expect(SHM).frame_limit(), V2, 0.0));
                     self.replica = Some(Replica::new(ReaderLimits { reassembly_bytes: p.reassembly_bytes }));
                 }
             }
@@ -130,34 +145,78 @@ impl Peer {
             for e in &evs {
                 if let Event::Op(op) = e {
                     if let Some(side) = &mut self.side { side.on_op(op); }
-                    if let Some(replica) = &mut self.replica {
-                        replica.apply(op);
-                        match op {
-                            Op::Val { id, body: ValBody::Gone, .. } => { self.existence.insert(id.clone(), false); }
-                            Op::Val { id, body: ValBody::Props(_), .. } => { self.existence.insert(id.clone(), true); }
-                            Op::Chunk { id, .. } if replica.get(id).is_some_and(|e| e.refused.is_none() && !e.props.is_empty()) => { self.existence.insert(id.clone(), true); }
-                            _ => {}
-                        }
-                    }
+                    self.note(op);
                 }
             }
             events.extend(evs);
         }
         if self.params.is_some() && self.link.is_open() && self.link.version() == VERSION { self.fallback()?; }
-        if let Some(side) = &mut self.side { side.drive_now(&mut self.ctl, &mut self.link, took)?; }
+        if let Some(side) = &mut self.side { side.drive_now(self.ctl.as_mut().expect(SHM), &mut self.link, took)?; }
         Ok(events)
     }
 
-    pub fn version(&self) -> u32 { self.link.version() }
+    /// What a value of the seat says to the replica and to what the peer knows exists.
+    fn note(&mut self, op: &Op) {
+        let Some(replica) = &mut self.replica else { return };
+        replica.apply(op);
+        match op {
+            Op::Val { id, body: ValBody::Gone, .. } => { self.existence.insert(id.clone(), false); }
+            Op::Val { id, body: ValBody::Props(_), .. } => { self.existence.insert(id.clone(), true); }
+            Op::Chunk { id, .. } if replica.get(id).is_some_and(|e| e.refused.is_none() && !e.props.is_empty()) => { self.existence.insert(id.clone(), true); }
+            _ => {}
+        }
+    }
+
+    /// Serves the namespace `ns` over TCP as `listen` says (docs/design.md, "Over TCP"): the seat reaches it through `graphlink-bridge connect`. There are no cells: what the seat
+    /// writes is read from a replica fed by its `val`s, as in version 2, and `val_cap` is the most bytes one chunk of a reply takes.
+    pub fn listen(ns: &str, listen: &Listen, val_cap: u32) -> Result<Peer, String> {
+        let owner = listen.open(ns)?;
+        let link = Link::new(Me { ns: ns.into(), build: format!("membrama {}", env!("CARGO_PKG_VERSION")), epoch: 0.0, support: vec![VERSION], initiator: false });
+        // no limit on a value received whole: over TCP version 1 sends no pieces
+        let replica = Some(Replica::new(ReaderLimits { reassembly_bytes: usize::MAX }));
+        Ok(Peer { ctl: None, tcp: Some(owner), conn_seen: 0, link, own: None, seat: None, name: ns.into(), numbers: Numbers { slots: 0, key_cap: 0, val_cap, epoch: 0, spins: 0, depth: 0 }, params: None, side: None, replica,
+            existence: HashMap::new(), deferred: Vec::new(), fault: None, revs: HashMap::new(), nodes: HashSet::new(), reclaim: Reclaim::new(), hello_sent: false, spins: 0, depth: 0, val_cap, asked: 0 })
+    }
+
+    /// The address the TCP side listens on (the port when `--listen` said port 0).
+    pub fn local_addr(&self) -> Option<std::net::SocketAddr> { self.tcp.as_ref().and_then(|t| t.local_addr().ok()) }
+
+    /// How many connections the TCP side has accepted (0 over shared memory): a new one is a seat that holds none of this peer's subscriptions, so the handler asks again.
+    pub fn connections(&self) -> u64 { self.tcp.as_ref().map_or(0, TcpOwner::connections) }
+
+    fn poll_tcp(&mut self) -> Result<Vec<Event>, String> {
+        let tcp = self.tcp.as_mut().expect("a TCP peer has its owner");
+        let evs = tcp.poll()?;
+        if tcp.connections() != self.conn_seen {
+            // a new seat knows nothing of the old one: its values are dropped and what this peer showed is retired
+            self.conn_seen = tcp.connections();
+            for id in tcp.nodes() { tcp.retire(&id)?; }
+            self.replica = Some(Replica::new(ReaderLimits { reassembly_bytes: usize::MAX }));
+            self.existence.clear();
+        }
+        let mut events = Vec::new();
+        for e in evs {
+            match &e {
+                Event::Op(Op::Wr { wid, .. }) => { self.tcp.as_mut().expect("a TCP peer has its owner").reply(wid, Some("membrama takes no writes".into()))?; continue; }
+                Event::Op(op) => self.note(op),
+                _ => {}
+            }
+            events.push(e);
+        }
+        Ok(events)
+    }
+
+    pub fn version(&self) -> u32 { if self.tcp.is_some() { VERSION } else { self.link.version() } }
     pub fn speaks_v2(&self) -> bool { self.side.is_some() }
-    pub fn is_open(&self) -> bool { self.link.is_open() && (self.side.is_some() || self.seat.is_some()) }
+    pub fn is_open(&self) -> bool { if let Some(t) = &self.tcp { return t.is_open(); } self.link.is_open() && (self.side.is_some() || self.seat.is_some()) }
 
     /// Whether the seat's end of the control rings has been dropped (the seat stopped): the peer should end.
-    pub fn is_closed(&self) -> bool { self.ctl.is_closed() }
+    pub fn is_closed(&self) -> bool { self.ctl.as_ref().map_or(false, Shm::is_closed) }
 
     /// Writes one cell of this peer's table (the next revision of it); the seat reads it as a replica of a node this namespace owns. The first cell of a node also makes the node's own
     /// cell (the node's id and an empty prop), which is what the seat's driver reads first.
     pub fn publish(&mut self, eid: &str, prop: &str, value: &J) -> Result<(), String> {
+        if let Some(t) = &mut self.tcp { return t.publish(eid, prop, value); }
         if let Some(side) = &mut self.side { side.publish(eid, prop, value); return Ok(()); }
         if self.own.is_none() { return Err("the link has not selected a transport yet".into()); }
         if self.nodes.insert(eid.to_string()) {
@@ -175,6 +234,7 @@ impl Peer {
 
     /// A node this peer owns goes away (the seat retired the request it answered): the node's own cell and every cell of it become Gone, and their slots can be reused once the seat has acknowledged.
     pub fn retire(&mut self, eid: &str) -> Result<(), String> {
+        if let Some(t) = &mut self.tcp { return t.retire(eid); }
         if let Some(side) = &mut self.side { side.retire(eid); return Ok(()); }
         if !self.nodes.remove(eid) { return Ok(()); }
         let prefix = cell_key(eid, "");
@@ -190,7 +250,7 @@ impl Peer {
 
     /// Retires every node this peer owns whose id starts with `prefix` (the chunk nodes of one reply).
     pub fn retire_prefix(&mut self, prefix: &str) -> Result<(), String> {
-        let mut ids: Vec<String> = match &self.side { Some(side) => side.nodes().into_iter().filter(|e| e.starts_with(prefix)).collect(), None => self.nodes.iter().filter(|e| e.starts_with(prefix)).cloned().collect() };
+        let mut ids: Vec<String> = if let Some(t) = &self.tcp { t.nodes().into_iter().filter(|e| e.starts_with(prefix)).collect() } else { match &self.side { Some(side) => side.nodes().into_iter().filter(|e| e.starts_with(prefix)).collect(), None => self.nodes.iter().filter(|e| e.starts_with(prefix)).cloned().collect() } };
         ids.sort();
         for e in ids { self.retire(&e)?; }
         Ok(())
@@ -202,14 +262,14 @@ impl Peer {
     /// After the pass: say that the seat's removals up to `seen` have been seen, and reuse the slots of this table the seat has acknowledged. An acknowledgement that cannot be written
     /// (this table has no slot left for it) is an error and is tried again next turn.
     pub fn after(&mut self, seen: u64) -> Result<(), String> {
-        if let Some(side) = &mut self.side { return side.drive_now(&mut self.ctl, &mut self.link, false); }
+        if let Some(t) = &mut self.tcp { return t.after(seen); }
+        if let Some(side) = &mut self.side { return side.drive_now(self.ctl.as_mut().expect(SHM), &mut self.link, false); }
         match (&self.seat, &mut self.own) { (Some(seat), Some(own)) => self.reclaim.after(seen, seat, own, self.spins, self.depth), _ => Ok(()) }
     }
 
     /// Asks the seat to publish a node (or a prefix) of its own to `/gl-<name>-sc`.
     pub fn subscribe(&mut self, target: Target, props: Option<Vec<String>>) -> Result<(), String> {
-        let frame = self.link.send(vec![Op::Sub { target, props, limit: None }])?;
-        self.ctl.send(&frame).map_err(|e| format!("the control rings: {e:?}"))
+        self.send_ops(vec![Op::Sub { target, props, limit: None }])
     }
 
     /// Tells the seat to stop publishing a node it was asked to.
@@ -278,8 +338,9 @@ impl Peer {
     fn next_id(&mut self, kind: &str) -> String { self.asked += 1; format!("{kind}{}", self.asked) }
 
     fn send_ops(&mut self, ops: Vec<Op>) -> Result<(), String> {
+        if let Some(t) = &mut self.tcp { return t.send(ops); }
         let frame = self.link.send(ops)?;
-        self.ctl.send(&frame).map_err(|e| format!("the control rings: {e:?}"))
+        self.ctl.as_mut().expect(SHM).send(&frame).map_err(|e| format!("the control rings: {e:?}"))
     }
 
     /// Writes a node the seat owns (`wr`); the id of the write, whose answer comes back as an `Op::Res` event.

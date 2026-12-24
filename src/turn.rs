@@ -55,7 +55,8 @@ pub trait Generator {
 
 #[derive(Default)]
 pub struct Handler {
-    subscribed: bool,
+    /// the connection the seat's values were asked on (`Peer::connections`): a new one is asked again
+    subscribed_on: Option<u64>,
     /// requests already answered or running: each is run once
     started: HashSet<String>,
     /// requests that ran: request node -> its id; when the seat retires the request, the reply and its chunks are retired
@@ -142,12 +143,12 @@ impl Handler {
         let mut events = peer.poll()?;
         if !peer.is_open() { return Ok(events); }
         let seen_removals = peer.before();   // the seat's removals counted before this turn's reading, acknowledged after it
-        if !self.subscribed && peer.is_open() {
+        if self.subscribed_on != Some(peer.connections()) && peer.is_open() {
             peer.subscribe(Target::Prefix(REQUEST.into()), None)?;
             peer.subscribe(Target::Prefix(PART.into()), None)?;
             peer.subscribe(Target::Prefix(MSG.into()), None)?;
             peer.subscribe(Target::Prefix(TOOL.into()), None)?;
-            self.subscribed = true;
+            self.subscribed_on = Some(peer.connections());
         }
         let ids: BTreeMap<String, String> = peer.scan_ids(REQUEST)?.into_iter().map(|eid| { let id = eid[REQUEST.len()..].to_string(); (eid, id) }).collect();
         // a request the seat has retired: its reply and chunks are retired too (their cells become Gone, and their slots can be reused once the seat has acknowledged)

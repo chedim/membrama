@@ -11,8 +11,10 @@ sha2 = "0.10"
 serde_json = "1"
 minijinja = { version = "=3.1.0", features = ["json", "serde", "preserve_order"] }
 minijinja-contrib = { version = "=3.1.0", features = ["pycompat"] }
-graphlink-core = "=0.1.8"
-graphlink-shm = "=0.1.8"
+# by path until a graphlink release has `TcpOwner::send` (graphlink commit 7fe17d9, docs/design.md "Over TCP"): the pin moves with that release
+graphlink-core = { path = "../graphlink/graphlink-core" }
+graphlink-shm = { path = "../graphlink/graphlink-shm" }
+graphlink-net = { path = "../graphlink/graphlink-net", features = ["tls"] }
 llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["common"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

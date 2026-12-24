@@ -2,6 +2,7 @@
 //! (the regions' sizes must equal what the seat declared; the model's context and the bank limits are the owner's choices).
 use crate::brain::{BrainConfig, Start};
 use crate::peer::Numbers;
+use graphlink_net::owner::Listen;
 use graphlink_shm::v2::V2Params;
 use std::collections::HashMap;
 
@@ -30,6 +31,8 @@ pub struct Config {
     /// The loop's numbers, when `--loop` is given.
     pub brain: Option<BrainConfig>,
     pub v2: Option<V2Params>,
+    /// `--listen`: serve over TCP instead of shared memory (docs/design.md, "Over TCP"); then `peer` is empty and `numbers` is zero but for `val_cap`.
+    pub listen: Option<Listen>,
 }
 
 /// Banks are on unless the limit says otherwise: the owner's choice (2026-11-18), and the measured limit (a bank is safe only alone in a prompt).
@@ -37,12 +40,13 @@ pub const DEFAULT_MAX_BANKS: usize = 1;
 
 const LOOP_OPTS: [&str; 8] = ["--loop-delta-cap", "--loop-max-new", "--loop-max-rounds", "--loop-ask-ms", "--loop-start", "--loop-history-window", "--loop-state", "--loop-dataset"];
 
-const VALUED: [&str; 27] = ["--queue-bytes", "--window", "--stall-s", "--reassembly-bytes", "--token-file", "--peer", "--ns", "--model", "--n-ctx", "--slots", "--key-cap", "--val-cap", "--epoch", "--spins", "--depth", "--bank-cap", "--max-banks", "--lora", "--lora-scale", "--loop-delta-cap", "--loop-max-new", "--loop-max-rounds", "--loop-ask-ms", "--loop-start", "--loop-history-window", "--loop-state", "--loop-dataset"];
+const VALUED: [&str; 30] = ["--listen", "--tls-dir", "--secret-file", "--queue-bytes", "--window", "--stall-s", "--reassembly-bytes", "--token-file", "--peer", "--ns", "--model", "--n-ctx", "--slots", "--key-cap", "--val-cap", "--epoch", "--spins", "--depth", "--bank-cap", "--max-banks", "--lora", "--lora-scale", "--loop-delta-cap", "--loop-max-new", "--loop-max-rounds", "--loop-ask-ms", "--loop-start", "--loop-history-window", "--loop-state", "--loop-dataset"];
 
 pub fn parse(args: &[String]) -> Result<Config, String> {
     let mut got: HashMap<&str, &str> = HashMap::new();
     let mut die_with_parent = false;
     let mut looping = false;
+    let mut sans: Vec<String> = Vec::new();
     let mut history = false;
     let mut i = 0;
     while i < args.len() {
@@ -50,11 +54,14 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         if a == "--die-with-parent" { die_with_parent = true; i += 1; continue; }
         if a == "--loop" { looping = true; i += 1; continue; }
         if a == "--loop-history" { history = true; i += 1; continue; }
+        if a == "--tls-san" { let Some(v) = args.get(i + 1) else { return Err("--tls-san needs a value".into()) }; sans.push(v.clone()); i += 2; continue; }
         let Some(opt) = VALUED.iter().find(|o| **o == a) else { return Err(format!("unknown option {a}")) };
         let Some(v) = args.get(i + 1) else { return Err(format!("{opt} needs a value")) };
         got.insert(opt, v);
         i += 2;
     }
+    const SHM_OPTIONS: [&str; 10] = ["--peer", "--slots", "--key-cap", "--epoch", "--spins", "--depth", "--queue-bytes", "--window", "--stall-s", "--reassembly-bytes"];
+    let listen = Listen::parse(&|o| got.get(o).map(|v| v.to_string()), sans, &SHM_OPTIONS)?;
     let text = |o: &str| got.get(o).map(|v| v.to_string()).ok_or_else(|| format!("missing {o} (no default: it is the owner's number)"));
     fn num<T: std::str::FromStr>(got: &HashMap<&str, &str>, o: &str) -> Result<T, String> {
         let v = got.get(o).ok_or_else(|| format!("missing {o} (no default: it is the owner's number)"))?;
@@ -79,20 +86,25 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
     } else if let Some(o) = LOOP_OPTS.iter().find(|o| got.contains_key(**o)) {
         return Err(format!("{o} is a number of the loop, which --loop turns on"));
     } else { None };
-    let v2 = V2Params::parse(&|o| got.get(o).map(|v| v.to_string()))?;
+    if listen.is_some() && looping { return Err("--loop is for the shared-memory link: with --listen the peer does not reconnect to the seat's log".into()); }
+    let v2 = if listen.is_some() { None } else { V2Params::parse(&|o| got.get(o).map(|v| v.to_string()))? };
     if let Some(p) = v2 {
         for (o, value) in [("--queue-bytes", p.queue_bytes), ("--reassembly-bytes", p.reassembly_bytes)] {
             if value == 0 || got[o].parse::<usize>().ok() != Some(value) { return Err(format!("{o}: must be a positive integer")); }
         }
         if p.window == 0 || got["--window"].parse::<u64>().ok() != Some(p.window) { return Err("--window: must be a positive integer".into()); }
     }
+    let (peer, numbers) = if listen.is_some() {
+        (String::new(), Numbers { slots: 0, key_cap: 0, val_cap: num(&got, "--val-cap")?, epoch: 0, spins: 0, depth: 0 })
+    } else {
+        (text("--peer")?, Numbers { slots: num(&got, "--slots")?, key_cap: num(&got, "--key-cap")?, val_cap: num(&got, "--val-cap")?, epoch: num(&got, "--epoch")?, spins: num(&got, "--spins")?, depth: num(&got, "--depth")? })
+    };
     Ok(Config {
-        peer: text("--peer")?, ns: text("--ns")?, model: text("--model")?, n_ctx: num(&got, "--n-ctx")?,
-        numbers: Numbers { slots: num(&got, "--slots")?, key_cap: num(&got, "--key-cap")?, val_cap: num(&got, "--val-cap")?, epoch: num(&got, "--epoch")?, spins: num(&got, "--spins")?, depth: num(&got, "--depth")? },
+        peer, ns: text("--ns")?, model: text("--model")?, n_ctx: num(&got, "--n-ctx")?, numbers,
         bank_cap: num(&got, "--bank-cap")?, max_banks: if got.contains_key("--max-banks") { num(&got, "--max-banks")? } else { DEFAULT_MAX_BANKS }, die_with_parent,
         token_file: got.get("--token-file").map(|v| v.to_string()),
         lora: got.get("--lora").map(|v| v.to_string()),
         lora_scale: if got.contains_key("--lora-scale") { num(&got, "--lora-scale")? } else { 1.0 },
-        brain, v2,
+        brain, v2, listen,
     })
 }

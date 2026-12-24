@@ -17,7 +17,7 @@ fn a_full_command_line_is_the_config() {
     assert_eq!(parse(&full()), Ok(Config {
         peer: "membrama".into(), ns: "membrama".into(), model: "/m/qwen3.gguf".into(), n_ctx: 2048,
         numbers: Numbers { slots: 256, key_cap: 128, val_cap: 4096, epoch: 1, spins: 1_000_000, depth: 32 },
-        bank_cap: 2_000_000_000, max_banks: 1, die_with_parent: true, token_file: None, lora: None, lora_scale: 1.0, brain: None, v2: None,
+        bank_cap: 2_000_000_000, max_banks: 1, die_with_parent: true, token_file: None, lora: None, lora_scale: 1.0, brain: None, v2: None, listen: None,
     }));
 }
 
@@ -92,4 +92,40 @@ fn a_lora_adapter_and_its_scale_are_optional() {
     a.extend(["--lora".into(), "/m/adapter.gguf".into(), "--lora-scale".into(), "0.5".into()]);
     let c = parse(&a).unwrap();
     assert_eq!(c.lora.as_deref(), Some("/m/adapter.gguf")); assert_eq!(c.lora_scale, 0.5);
+}
+
+fn listening() -> Vec<String> {
+    "--listen 127.0.0.1:7011 --ns membrama --model /m/qwen3.gguf --n-ctx 2048 --val-cap 4096 --bank-cap 2000000000 --die-with-parent".split(' ').map(String::from).collect()
+}
+
+#[test]
+fn listen_replaces_the_shared_memory_options_and_keeps_val_cap() {
+    let c = parse(&listening()).unwrap();
+    assert_eq!(c.listen.as_ref().map(|l| l.addr.as_str()), Some("127.0.0.1:7011"));
+    assert_eq!(c.numbers.val_cap, 4096);
+    assert_eq!(c.ns, "membrama");
+    for opt in ["--peer", "--slots", "--key-cap", "--epoch", "--spins", "--depth", "--queue-bytes", "--window", "--stall-s", "--reassembly-bytes"] {
+        let mut a = listening(); a.push(opt.into()); a.push("1".into());
+        let e = parse(&a).unwrap_err();
+        assert!(e.contains(opt), "{opt}: {e}");
+    }
+    let mut a = listening(); let i = a.iter().position(|x| x == "--val-cap").unwrap(); a.remove(i); a.remove(i);
+    assert!(parse(&a).unwrap_err().contains("--val-cap"));
+}
+
+#[test]
+fn listen_takes_the_bridges_transport_options_and_a_public_address_needs_a_secret() {
+    let mut a = listening(); a.extend("--tls-dir /t --tls-san a.example --tls-san b.example --secret-file /s --token-file /k".split(' ').map(String::from));
+    let l = parse(&a).unwrap().listen.unwrap();
+    assert_eq!((l.tls_dir.as_deref(), l.tls_sans.clone(), l.secret_file.as_deref(), l.token_file.as_deref()), (Some("/t"), vec!["a.example".to_string(), "b.example".to_string()], Some("/s"), Some("/k")));
+    let mut p = listening(); let i = p.iter().position(|x| x == "--listen").unwrap(); p[i + 1] = "0.0.0.0:7011".into();
+    assert!(parse(&p).unwrap_err().contains("--secret-file"));
+    let mut q = full(); q.push("--tls-dir".into()); q.push("/t".into());
+    assert!(parse(&q).unwrap_err().contains("--listen"), "a TLS option is for --listen");
+}
+
+#[test]
+fn the_loop_is_for_the_shared_memory_link() {
+    let mut a = listening(); a.push("--loop".into());
+    assert!(parse(&a).unwrap_err().contains("--loop"));
 }
