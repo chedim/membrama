@@ -165,6 +165,33 @@ fn the_model_asks_for_a_tool_and_answers_from_its_result(backend: &LlamaBackend,
     assert!(a.contains("19") || a.contains("fog"), "the answer should use the tool's result: {a:?}");
 }
 
+/// A prompt that cannot fit in the context is refused before the model reads any of it (the error names the sizes), the sequence keeps what it held, and the next request is answered.
+fn a_prompt_longer_than_the_context_fails_before_the_model_reads_any_of_it(backend: &LlamaBackend, model: &LlamaModel) {
+    const N_CTX: u32 = 256;
+    let long = format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", "word ".repeat(400));
+    // the runner alone: nothing is decoded, and the reason names the prompt's tokens and the context's
+    let mut runner = Runner::new(model, backend, N_CTX).expect("runner");
+    let tokens = runner.tokenize(&long);
+    assert!(tokens.len() > N_CTX as usize, "the test prompt must be longer than the context");
+    let why = runner.set_prompt(&tokens).expect_err("a prompt longer than the context cannot be read");
+    assert_eq!(runner.decoded(), 0, "no token of an unanswerable prompt is read");
+    assert!(why.contains(&tokens.len().to_string()) && why.contains(&N_CTX.to_string()), "the reason names the sizes: {why:?}");
+    // the same through the seat's request: the reply is an error with that reason, and a request that fits is answered after it
+    let mut gen = EngineGenerator::new(Runner::new(model, backend, N_CTX).expect("runner"), "test-model", 100_000_000, 0);
+    let mut seat = FakeSeat::start("m8"); let mut peer = seat.peer(); seat.run(&mut peer); let mut h = Handler::new();
+    for (id, text) in [("1", long.as_str()), ("2", "<|im_start|>user\nSay hi.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")] {
+        let eid = format!("membrane::LlmPart:{id}:0"); seat.put(&eid, "kind", json!("text")); seat.put(&eid, "text", json!(text));
+        let req = format!("membrane::LlmRequest:{id}");
+        seat.put(&req, "server", json!("membrama")); seat.put(&req, "parts", json!([eid])); seat.put(&req, "settings", json!({"max_new": 6}));
+        for _ in 0..5 { h.tick(&mut peer, &mut gen).unwrap(); }
+    }
+    let r = seat.reader();
+    assert_eq!(cell(&r, "membrama::Reply:1", "state"), Some(json!("error")));
+    let e = cell(&r, "membrama::Reply:1", "error").unwrap().as_str().unwrap().to_string();
+    assert!(e.contains(&N_CTX.to_string()), "the seat is told the context size: {e:?}");
+    assert_eq!(cell(&r, "membrama::Reply:2", "state"), Some(json!("done")), "{:?}", cell(&r, "membrama::Reply:2", "error"));
+}
+
 #[test]
 fn the_turn_over_a_real_model() {
     let Some(path) = model_path() else { return };
@@ -177,6 +204,7 @@ fn the_turn_over_a_real_model() {
         ("the_model_asks_for_a_tool_and_answers_from_its_result", the_model_asks_for_a_tool_and_answers_from_its_result as fn(&LlamaBackend, &LlamaModel)),
         ("a_request_with_the_same_start_reads_only_what_differs", a_request_with_the_same_start_reads_only_what_differs as fn(&LlamaBackend, &LlamaModel)),
         ("a_request_with_more_entity_parts_than_the_limit_is_read_as_text_and_answers_right", a_request_with_more_entity_parts_than_the_limit_is_read_as_text_and_answers_right as fn(&LlamaBackend, &LlamaModel)),
+        ("a_prompt_longer_than_the_context_fails_before_the_model_reads_any_of_it", a_prompt_longer_than_the_context_fails_before_the_model_reads_any_of_it as fn(&LlamaBackend, &LlamaModel)),
     ] {
         eprintln!("scenario: {name}");
         scenario(&backend, &model);

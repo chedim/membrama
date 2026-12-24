@@ -22,6 +22,8 @@ pub struct Runner<'m> {
     model: &'m LlamaModel,
     ctx: LlamaContext<'m>,
     n_batch: usize,
+    /// The tokens the context holds in all: the prompt and the answer share it.
+    n_ctx: usize,
     pos: i32,
     decoded: usize,
     /// The tokens the live sequence holds, in order (prompt, then what was generated); `None` once a bank was spliced in, because a bank's tokens are not known here.
@@ -36,7 +38,7 @@ impl<'m> Runner<'m> {
     pub fn new(model: &'m LlamaModel, backend: &LlamaBackend, n_ctx: u32) -> Result<Self, String> {
         let params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(n_ctx)).with_n_batch(n_ctx);
         let ctx = model.new_context(backend, params).map_err(e("context"))?;
-        Ok(Runner { model, ctx, n_batch: n_ctx as usize, pos: 0, decoded: 0, live: Some(Vec::new()), lora: None })
+        Ok(Runner { model, ctx, n_batch: n_ctx as usize, n_ctx: n_ctx as usize, pos: 0, decoded: 0, live: Some(Vec::new()), lora: None })
     }
 
     /// Forgets the live sequence.
@@ -77,8 +79,16 @@ impl<'m> Runner<'m> {
         self.read_tokens(&tokens)
     }
 
+    /// Whether a prompt of `total` tokens can be read: it must leave room for at least one token of the answer. One that cannot is refused before
+    /// the model reads any of it (the first context's worth of it used to be read, and the rest then failed in llama.cpp with "failed to find a memory slot").
+    fn fits(&self, total: usize) -> Result<(), String> {
+        if total >= self.n_ctx { return Err(format!("the prompt reaches {total} tokens and the context holds {}: it cannot be read, and none of it was", self.n_ctx)); }
+        Ok(())
+    }
+
     /// Reads `tokens` after what the live sequence holds.
     fn read_tokens(&mut self, tokens: &[LlamaToken]) -> Result<(), String> {
+        self.fits(self.pos as usize + tokens.len())?;
         for chunk in tokens.chunks(self.n_batch) {
             let mut batch = LlamaBatch::new(chunk.len(), 1);
             let last = chunk.len() - 1;
@@ -97,6 +107,7 @@ impl<'m> Runner<'m> {
     /// answer does not change), the rest is dropped and only the tokens that differ are read. At least the last token is always read, to have its logits.
     /// A sequence with a spliced bank in it is not reused: it is reset.
     pub fn set_prompt(&mut self, tokens: &[LlamaToken]) -> Result<(), String> {
+        self.fits(tokens.len())?;
         let keep = match &self.live {
             Some(live) => common_prefix_len(live, tokens).min(tokens.len().saturating_sub(1)),
             None => 0,
