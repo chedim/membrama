@@ -36,7 +36,7 @@ fn part(seat: &mut FakeSeat, id: &str, n: usize, text: &str) {
 /// the seat writes the request node listing `n` parts
 fn request(seat: &mut FakeSeat, id: &str, n: usize, settings: J) {
     let eid = format!("membrane::LlmRequest:{id}");
-    seat.put(&eid, "server", json!("m"));
+    seat.put(&eid, "server", json!("membrama"));
     seat.put(&eid, "parts", json!((0..n).map(|i| format!("membrane::LlmPart:{id}:{i}")).collect::<Vec<_>>()));
     seat.put(&eid, "settings", settings);
 }
@@ -65,7 +65,7 @@ fn v2_generation_pumps_abort_and_preserves_unrelated_events() {
     while let Some(f) = ctl.recv().unwrap() { link.receive(f); }
     let vals = vec![
         Op::Val { id: "membrane::LlmPart:1:0".into(), r: 1.0, rid: None, body: ValBody::Props(json!({"kind":"text", "text":"hello"})) },
-        Op::Val { id: "membrane::LlmRequest:1".into(), r: 1.0, rid: None, body: ValBody::Props(json!({"server":"m", "parts":["membrane::LlmPart:1:0"], "settings":{"max_new":10}})) },
+        Op::Val { id: "membrane::LlmRequest:1".into(), r: 1.0, rid: None, body: ValBody::Props(json!({"server":"membrama", "parts":["membrane::LlmPart:1:0"], "settings":{"max_new":10}})) },
     ];
     let f = link.send(vals).unwrap(); ctl.send(&f).unwrap();
     struct During<'a> { ctl: &'a mut Shm, link: &'a mut Link, stopped: bool }

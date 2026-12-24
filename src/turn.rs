@@ -154,11 +154,13 @@ impl Handler {
         // a request the seat has retired: its reply and chunks are retired too (their cells become Gone, and their slots can be reused once the seat has acknowledged)
         let retired: Vec<String> = self.finished.keys().filter(|e| !ids.contains_key(*e)).cloned().collect();
         for e in retired {
-            if let Some(id) = self.finished.remove(&e) { peer.retire(&reply(&id))?; peer.retire_prefix(&format!("membrama::Chunk:{id}:"))?; }
+            if let Some(id) = self.finished.remove(&e) { peer.retire(&reply(peer, &id))?; peer.retire_prefix(&format!("{}::Chunk:{id}:", peer.ns()))?; }
             self.started.remove(&e);
         }
         for (eid, id) in ids {
             if self.started.contains(&eid) { continue; }
+            // the seat shows every peer every request; this one answers the requests that name it (`server` is the namespace of the peer)
+            match peer.read(&eid, "server")? { Some(J::String(s)) if s == peer.ns() => {} Some(_) => continue, None => continue }
             match read_request(peer, &eid, &id, &*generator)? {
                 Read::Wait => {}
                 Read::Aborted => { self.started.insert(eid.clone()); self.finished.insert(eid, id.clone()); finish(peer, &id, "aborted", 0, None, None)?; }
@@ -176,12 +178,12 @@ impl Handler {
     }
 }
 
-fn reply(id: &str) -> String { format!("membrama::Reply:{id}") }
-fn chunk(id: &str, n: usize) -> String { format!("membrama::Chunk:{id}:{n}") }
+fn reply(peer: &Peer, id: &str) -> String { format!("{}::Reply:{id}", peer.ns()) }
+fn chunk(peer: &Peer, id: &str, n: usize) -> String { format!("{}::Chunk:{id}:{n}", peer.ns()) }
 
 /// The last words of a request's reply: the state, how many chunks exist, what it cost, why it failed.
 fn finish(peer: &mut Peer, id: &str, state: &str, chunks: usize, usage: Option<&Usage>, error: Option<&str>) -> Result<(), String> {
-    let r = reply(id);
+    let r = reply(peer, id);
     peer.publish(&r, "chunks", &json!(chunks))?;
     if let Some(u) = usage { peer.publish(&r, "usage", &json!({"read": u.read, "loaded": u.loaded, "generated": u.generated}))?; }
     if let Some(e) = error { peer.publish(&r, "error", &json!(e))?; }
@@ -191,7 +193,7 @@ fn finish(peer: &mut Peer, id: &str, state: &str, chunks: usize, usage: Option<&
 /// Runs one job: the reply says `running`, the text goes into chunk nodes as it is produced (the current chunk is rewritten as it grows
 /// and a new one starts when it is full), and the reply ends `done`, `aborted` or `error`.
 fn run(peer: &mut Peer, generator: &mut dyn Generator, request: &str, job: &Job) -> Result<(), String> {
-    let r = reply(&job.id);
+    let r = reply(peer, &job.id);
     peer.publish(&r, "chunks", &json!(0))?;
     peer.publish(&r, "state", &json!("running"))?;
     let cap = (peer.val_cap() as usize).saturating_sub(CBOR_TEXT_HEADER);
@@ -213,7 +215,7 @@ fn run(peer: &mut Peer, generator: &mut dyn Generator, request: &str, job: &Job)
             if chunks == 0 { chunks = 1; }
             current.push_str(&rest[..take]);
             rest = &rest[take..];
-            if let Err(e) = peer.publish(&chunk(&job.id, chunks - 1), "text", &json!(current)).and_then(|_| peer.publish(&r, "chunks", &json!(chunks))) { failed = Some(e); return false; }
+            if let Err(e) = peer.publish(&chunk(peer, &job.id, chunks - 1), "text", &json!(current)).and_then(|_| peer.publish(&r, "chunks", &json!(chunks))) { failed = Some(e); return false; }
         }
         if let Err(e) = peer.pump_during_generation() { transport_failed = Some(e); return false; }
         match peer.read(request, "abort") { Ok(v) if truthy(v.as_ref()) => { aborted = true; false } Ok(_) => true, Err(e) => { failed = Some(e); false } }

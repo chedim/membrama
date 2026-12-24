@@ -25,7 +25,7 @@ fn ticks(h: &mut Handler, p: &mut Peer) { for _ in 0..4 { h.tick(p, &mut Gen).un
 fn ask(seat: &mut FakeSeat, id: &str) {
     seat.put(&format!("membrane::LlmPart:{id}:0"), "kind", json!("text")); seat.put(&format!("membrane::LlmPart:{id}:0"), "text", json!("hi"));
     let req = format!("membrane::LlmRequest:{id}");
-    seat.put(&req, "server", json!("m")); seat.put(&req, "parts", json!([format!("membrane::LlmPart:{id}:0")])); seat.put(&req, "settings", json!({"max_new": 8}));
+    seat.put(&req, "server", json!("membrama")); seat.put(&req, "parts", json!([format!("membrane::LlmPart:{id}:0")])); seat.put(&req, "settings", json!({"max_new": 8}));
 }
 fn retire(seat: &mut FakeSeat, id: &str) { seat.retire(&format!("membrane::LlmRequest:{id}")); seat.retire(&format!("membrane::LlmPart:{id}:0")); }
 fn state(seat: &FakeSeat, eid: &str, prop: &str) -> Option<CellState> {

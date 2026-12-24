@@ -38,7 +38,7 @@ fn tool(seat: &mut FakeSeat, id: &str, n: usize, name: &str) {
 }
 fn chat(seat: &mut FakeSeat, id: &str, msgs: usize, tools: usize, settings: Value) {
     let req = format!("membrane::LlmRequest:{id}");
-    seat.put(&req, "server", json!("m"));
+    seat.put(&req, "server", json!("membrama"));
     seat.put(&req, "messages", json!((0..msgs).map(|i| format!("membrane::LlmMsg:{id}:{i}")).collect::<Vec<_>>()));
     if tools > 0 { seat.put(&req, "tools", json!((0..tools).map(|i| format!("membrane::LlmTool:{id}:{i}")).collect::<Vec<_>>())); }
     seat.put(&req, "settings", settings);

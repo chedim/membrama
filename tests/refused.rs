@@ -19,7 +19,7 @@ fn ticks(h: &mut Handler, p: &mut Peer, g: &mut Gen) { for _ in 0..5 { h.tick(p,
 fn msg(seat: &mut FakeSeat, n: usize, role: &str, content: &str) { let e = format!("membrane::LlmMsg:1:{n}"); seat.put(&e, "role", json!(role)); seat.put(&e, "content", json!(content)); }
 fn chat(seat: &mut FakeSeat, msgs: usize, tools: usize) {
     let r = "membrane::LlmRequest:1";
-    seat.put(r, "server", json!("m")); seat.put(r, "messages", json!((0..msgs).map(|i| format!("membrane::LlmMsg:1:{i}")).collect::<Vec<_>>()));
+    seat.put(r, "server", json!("membrama")); seat.put(r, "messages", json!((0..msgs).map(|i| format!("membrane::LlmMsg:1:{i}")).collect::<Vec<_>>()));
     if tools > 0 { seat.put(r, "tools", json!((0..tools).map(|i| format!("membrane::LlmTool:1:{i}")).collect::<Vec<_>>())); }
     seat.put(r, "settings", json!({"max_new": 4}));
 }
@@ -36,7 +36,7 @@ fn a_part_whose_text_the_seat_could_not_store_is_an_error_reply() {
     let (mut seat, mut peer, mut h) = started("x1");
     seat.put("membrane::LlmPart:1:0", "kind", json!("text")); seat.refuse("membrane::LlmPart:1:0", "text", WHY);
     let r = "membrane::LlmRequest:1";
-    seat.put(r, "server", json!("m")); seat.put(r, "parts", json!(["membrane::LlmPart:1:0"])); seat.put(r, "settings", json!({"max_new": 4}));
+    seat.put(r, "server", json!("membrama")); seat.put(r, "parts", json!(["membrane::LlmPart:1:0"])); seat.put(r, "settings", json!({"max_new": 4}));
     let mut g = Gen::default(); ticks(&mut h, &mut peer, &mut g);
     errored(&seat, &g, &["membrane::LlmPart:1:0", "text", "capacity of a value"]);
 }
@@ -72,7 +72,7 @@ fn tool_calls_the_seat_could_not_store_are_an_error_and_not_dropped_from_the_his
 fn a_list_of_messages_the_seat_could_not_store_is_an_error_reply() {
     let (mut seat, mut peer, mut h) = started("x5");
     let r = "membrane::LlmRequest:1";
-    seat.put(r, "server", json!("m")); seat.refuse(r, "messages", WHY); seat.put(r, "settings", json!({"max_new": 4}));
+    seat.put(r, "server", json!("membrama")); seat.refuse(r, "messages", WHY); seat.put(r, "settings", json!({"max_new": 4}));
     let mut g = Gen::default(); ticks(&mut h, &mut peer, &mut g);
     errored(&seat, &g, &["membrane::LlmRequest:1", "messages"]);
 }

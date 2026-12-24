@@ -32,6 +32,7 @@ pub struct Peer {
     own: Option<Cells>,
     seat: Option<CellsReader>,
     name: String,
+    ns: String,
     numbers: Numbers,
     params: Option<V2Params>,
     side: Option<Side>,
@@ -57,6 +58,8 @@ fn cell_key(eid: &str, prop: &str) -> String { format!("{eid}\u{1}{prop}") }
 
 impl Peer {
     /// The token the seat made for this peer; it goes in the hello (the seat refuses a hello without one).
+    /// The namespace this peer's nodes live in: `<ns>::Reply:<id>`, `<ns>::Chunk:<id>:<k>`.
+    pub fn ns(&self) -> &str { &self.ns }
     pub fn with_token(mut self, token: String) -> Peer { self.link = self.link.with_token(token); self }
 
     /// `name` is the peer's name in the seat's `peers` fact (the regions are `/gl-<name>-ctl`, `-sc`, `-pc`); `ns` is the namespace it owns.
@@ -70,7 +73,7 @@ impl Peer {
         } else { (None, None) };
         let mut link = Link::new(Me { ns: ns.into(), build: format!("membrama {}", env!("CARGO_PKG_VERSION")), epoch: n.epoch as f64, support: vec![VERSION], initiator: false });
         if v2.is_some() { link.offer(vec![VERSION, V2]); }
-        Ok(Peer { ctl, tcp: None, conn_seen: 0, link, own, seat, name: name.into(), numbers: n.clone(), params: v2, side: None, replica: None, existence: HashMap::new(), deferred: Vec::new(), fault: None, revs: HashMap::new(), nodes: HashSet::new(), reclaim: Reclaim::new(), hello_sent: false, spins: n.spins, depth: n.depth, val_cap: n.val_cap, asked: 0 })
+        Ok(Peer { ctl, tcp: None, conn_seen: 0, link, own, seat, name: name.into(), ns: ns.into(), numbers: n.clone(), params: v2, side: None, replica: None, existence: HashMap::new(), deferred: Vec::new(), fault: None, revs: HashMap::new(), nodes: HashSet::new(), reclaim: Reclaim::new(), hello_sent: false, spins: n.spins, depth: n.depth, val_cap: n.val_cap, asked: 0 })
     }
 
     fn fallback(&mut self) -> Result<(), String> {
@@ -174,7 +177,7 @@ impl Peer {
         let link = Link::new(Me { ns: ns.into(), build: format!("membrama {}", env!("CARGO_PKG_VERSION")), epoch: 0.0, support: vec![VERSION], initiator: false });
         // no limit on a value received whole: over TCP version 1 sends no pieces
         let replica = Some(Replica::new(ReaderLimits { reassembly_bytes: usize::MAX }));
-        Ok(Peer { ctl: None, tcp: Some(owner), conn_seen: 0, link, own: None, seat: None, name: ns.into(), numbers: Numbers { slots: 0, key_cap: 0, val_cap, epoch: 0, spins: 0, depth: 0 }, params: None, side: None, replica,
+        Ok(Peer { ctl: None, tcp: Some(owner), conn_seen: 0, link, own: None, seat: None, name: ns.into(), ns: ns.into(), numbers: Numbers { slots: 0, key_cap: 0, val_cap, epoch: 0, spins: 0, depth: 0 }, params: None, side: None, replica,
             existence: HashMap::new(), deferred: Vec::new(), fault: None, revs: HashMap::new(), nodes: HashSet::new(), reclaim: Reclaim::new(), hello_sent: false, spins: 0, depth: 0, val_cap, asked: 0 })
     }
 

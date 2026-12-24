@@ -20,7 +20,7 @@ fn a_request_over_a_real_model_is_answered(backend: &LlamaBackend, model: &Llama
         let eid = format!("membrane::LlmPart:1:{i}");
         seat.put(&eid, "kind", json!("text")); seat.put(&eid, "text", json!(t));
     }
-    seat.put("membrane::LlmRequest:1", "server", json!("m"));
+    seat.put("membrane::LlmRequest:1", "server", json!("membrama"));
     seat.put("membrane::LlmRequest:1", "parts", json!((0..3).map(|i| format!("membrane::LlmPart:1:{i}")).collect::<Vec<_>>()));
     seat.put("membrane::LlmRequest:1", "settings", json!({"max_new": 12}));
     let mut h = Handler::new();
@@ -47,7 +47,7 @@ fn ask(seat: &mut FakeSeat, id: &str, entities: &[(&str, &str, &str)], question:
     for (i, (e, v, t)) in entities.iter().enumerate() { put_part(seat, i + 1, "entity", t, Some((e, v))); }
     put_part(seat, entities.len() + 1, "text", &post(question), None);
     let req = format!("membrane::LlmRequest:{id}");
-    seat.put(&req, "server", json!("m")); seat.put(&req, "parts", json!(ids)); seat.put(&req, "settings", json!({"max_new": 12}));
+    seat.put(&req, "server", json!("membrama")); seat.put(&req, "parts", json!(ids)); seat.put(&req, "settings", json!({"max_new": 12}));
 }
 
 fn answer(r: &graphlink_shm::cells::CellsReader, id: &str) -> String { cell(r, &format!("membrama::Chunk:{id}:0"), "text").map(|v| v.as_str().unwrap().to_lowercase()).unwrap_or_default() }
@@ -115,7 +115,7 @@ fn a_request_with_the_same_start_reads_only_what_differs(backend: &LlamaBackend,
         let eid = format!("membrane::LlmPart:{id}:0"); seat.put(&eid, "kind", json!("text")); seat.put(&eid, "text", json!(long));
         let eid2 = format!("membrane::LlmPart:{id}:1"); seat.put(&eid2, "kind", json!("text")); seat.put(&eid2, "text", json!(post(q)));
         let req = format!("membrane::LlmRequest:{id}");
-        seat.put(&req, "server", json!("m")); seat.put(&req, "parts", json!([eid, eid2])); seat.put(&req, "settings", json!({"max_new": 8}));
+        seat.put(&req, "server", json!("membrama")); seat.put(&req, "parts", json!([eid, eid2])); seat.put(&req, "settings", json!({"max_new": 8}));
         for _ in 0..5 { h.tick(peer, gen).unwrap(); }
     };
     let mut gen = EngineGenerator::new(Runner::new(model, backend, 2048).expect("runner"), "test-model", 100_000_000, 1);
@@ -141,7 +141,7 @@ fn the_model_asks_for_a_tool_and_answers_from_its_result(backend: &LlamaBackend,
     msg(&mut seat, "1", 0, json!({"role": "user", "content": "What is the weather in Lima right now? Use the tool."}));
     let ask = |seat: &mut FakeSeat, id: &str, n: usize| {
         let req = format!("membrane::LlmRequest:{id}");
-        seat.put(&req, "server", json!("m")); seat.put(&req, "messages", json!((0..n).map(|i| format!("membrane::LlmMsg:{id}:{i}")).collect::<Vec<_>>()));
+        seat.put(&req, "server", json!("membrama")); seat.put(&req, "messages", json!((0..n).map(|i| format!("membrane::LlmMsg:{id}:{i}")).collect::<Vec<_>>()));
         seat.put(&req, "tools", json!(["membrane::LlmTool:1:0"])); seat.put(&req, "settings", json!({"max_new": 80, "enable_thinking": false}));
     };
     ask(&mut seat, "1", 1);
@@ -156,7 +156,7 @@ fn the_model_asks_for_a_tool_and_answers_from_its_result(backend: &LlamaBackend,
     msg(&mut seat, "2", 0, json!({"role": "user", "content": "What is the weather in Lima right now? Use the tool."}));
     msg(&mut seat, "2", 1, json!({"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "get_weather", "arguments": calls[0]["arguments"]}}]}));
     msg(&mut seat, "2", 2, json!({"role": "tool", "content": "{\"temperature_c\": 19, \"sky\": \"fog\"}"}));
-    seat.put("membrane::LlmRequest:2", "server", json!("m")); seat.put("membrane::LlmRequest:2", "messages", json!((0..3).map(|i| format!("membrane::LlmMsg:2:{i}")).collect::<Vec<_>>()));
+    seat.put("membrane::LlmRequest:2", "server", json!("membrama")); seat.put("membrane::LlmRequest:2", "messages", json!((0..3).map(|i| format!("membrane::LlmMsg:2:{i}")).collect::<Vec<_>>()));
     seat.put("membrane::LlmRequest:2", "tools", json!(["membrane::LlmTool:1:0"])); seat.put("membrane::LlmRequest:2", "settings", json!({"max_new": 60, "enable_thinking": false}));
     for _ in 0..5 { h.tick(&mut peer, &mut gen).unwrap(); }
     let r = seat.reader();

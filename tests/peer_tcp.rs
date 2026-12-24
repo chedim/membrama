@@ -59,10 +59,10 @@ fn the_peer_reads_what_the_seat_sends_and_asks_for_what_it_wants() {
     peer.subscribe(Target::Prefix("membrane::LlmRequest:".into()), None).unwrap();
     let end = Instant::now() + Duration::from_secs(5);
     while !s.ops.iter().any(|o| matches!(o, Op::Sub { target: Target::Prefix(p), .. } if p == "membrane::LlmRequest:")) { turn(&mut peer, &mut s); assert!(Instant::now() < end, "the sub did not reach the seat"); }
-    say(&mut s, vec![val("membrane::LlmRequest:1", 1.0, json!({"server": "m", "abort": false}))]);
+    say(&mut s, vec![val("membrane::LlmRequest:1", 1.0, json!({"server": "membrama", "abort": false}))]);
     let end = Instant::now() + Duration::from_secs(5);
     while peer.read("membrane::LlmRequest:1", "server").unwrap().is_none() { turn(&mut peer, &mut s); assert!(Instant::now() < end, "the value did not arrive"); }
-    assert_eq!(peer.read("membrane::LlmRequest:1", "server").unwrap(), Some(json!("m")));
+    assert_eq!(peer.read("membrane::LlmRequest:1", "server").unwrap(), Some(json!("membrama")));
     assert_eq!(peer.exists("membrane::LlmRequest:1").unwrap(), Some(true));
     assert_eq!(peer.scan_ids("membrane::LlmRequest:").unwrap(), vec!["membrane::LlmRequest:1".to_string()]);
     say(&mut s, vec![Op::Val { id: "membrane::LlmRequest:1".into(), r: 2.0, rid: None, body: ValBody::Gone }]);
@@ -91,7 +91,7 @@ fn what_the_peer_shows_goes_to_a_seat_that_asked_for_it_when_after_is_called() {
 fn a_new_connection_holds_none_of_the_old_state() {
     let (mut peer, addr) = listen();
     let mut a = dial(&mut peer, &addr);
-    say(&mut a, vec![val("membrane::LlmRequest:old", 1.0, json!({"server": "m"}))]);
+    say(&mut a, vec![val("membrane::LlmRequest:old", 1.0, json!({"server": "membrama"}))]);
     let end = Instant::now() + Duration::from_secs(5);
     while peer.read("membrane::LlmRequest:old", "server").unwrap().is_none() { turn(&mut peer, &mut a); assert!(Instant::now() < end, "no value"); }
     peer.publish("membrama::Reply:old", "state", &json!("done")).unwrap();
@@ -140,7 +140,7 @@ fn the_handler_answers_a_request_over_tcp_and_asks_again_after_a_new_connection(
             if !sent && s.ops.iter().any(|o| matches!(o, Op::Sub { target: Target::Prefix(p), .. } if p == "membrane::LlmRequest:")) {
                 say(&mut s, vec![
                     val(&format!("membrane::LlmPart:{id}:0"), 1.0, json!({"kind": "text", "text": "hi"})),
-                    val(&format!("membrane::LlmRequest:{id}"), 1.0, json!({"server": "m", "parts": [format!("membrane::LlmPart:{id}:0")], "settings": {"max_new": 10}})),
+                    val(&format!("membrane::LlmRequest:{id}"), 1.0, json!({"server": "membrama", "parts": [format!("membrane::LlmPart:{id}:0")], "settings": {"max_new": 10}})),
                 ]);
                 sent = true;
             }
@@ -151,4 +151,36 @@ fn the_handler_answers_a_request_over_tcp_and_asks_again_after_a_new_connection(
         let text: String = (0..2).filter_map(|n| vals(&s.ops, &format!("membrama::Chunk:{id}:{n}")).last().and_then(|p| p["text"].as_str().map(str::to_string))).collect();
         assert!(text.contains("hello") || text == "hello", "round {round}: {text:?}");
     }
+}
+
+#[test]
+fn replies_live_in_the_peers_namespace_and_a_request_that_names_another_peer_is_not_answered() {
+    let l = Listen { addr: "127.0.0.1:0".into(), ..Listen::default() };
+    let mut peer = Peer::listen("legion-4b", &l, 4096).unwrap();
+    let addr = peer.local_addr().unwrap().to_string();
+    let mut h = Handler::new();
+    let mut g = Gen { pieces: vec!["ok".into()] };
+    let mut s = dial(&mut peer, &addr);
+    say(&mut s, vec![Op::Sub { target: Target::Prefix("legion-4b::".into()), props: None, limit: None }]);
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut sent = false;
+    loop {
+        h.tick(&mut peer, &mut g).unwrap();
+        take(&mut s);
+        if !sent && s.ops.iter().any(|o| matches!(o, Op::Sub { target: Target::Prefix(p), .. } if p == "membrane::LlmRequest:")) {
+            say(&mut s, vec![
+                val("membrane::LlmPart:other:0", 1.0, json!({"kind": "text", "text": "x"})),
+                val("membrane::LlmRequest:other", 1.0, json!({"server": "legion-1b", "parts": ["membrane::LlmPart:other:0"], "settings": {"max_new": 10}})),
+                val("membrane::LlmPart:mine:0", 1.0, json!({"kind": "text", "text": "y"})),
+                val("membrane::LlmRequest:mine", 1.0, json!({"server": "legion-4b", "parts": ["membrane::LlmPart:mine:0"], "settings": {"max_new": 10}})),
+            ]);
+            sent = true;
+        }
+        if vals(&s.ops, "legion-4b::Reply:mine").iter().any(|p| p["state"] == json!("done")) { break; }
+        std::thread::sleep(Duration::from_millis(3));
+        assert!(Instant::now() < end, "no reply: {:?}", s.ops);
+    }
+    for _ in 0..20 { h.tick(&mut peer, &mut g).unwrap(); take(&mut s); std::thread::sleep(Duration::from_millis(3)); }
+    assert!(vals(&s.ops, "legion-4b::Reply:other").is_empty(), "a request for another server is left to that server: {:?}", s.ops);
+    assert!(vals(&s.ops, "membrama::Reply:mine").is_empty(), "nothing is published outside the peer's own namespace");
 }
