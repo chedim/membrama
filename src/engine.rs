@@ -140,15 +140,19 @@ impl<'m> Runner<'m> {
     /// Greedy decoding of up to `max_new` tokens from where the live sequence stands; the text as one string.
     pub fn generate(&mut self, max_new: usize) -> Result<String, String> {
         let mut out = String::new();
-        self.generate_with(max_new, &mut |t| { out.push_str(t); true })?;
+        self.generate_with(max_new, None, &mut |t| { out.push_str(t); true })?;
         Ok(out)
     }
 
     /// The same, handing the text to `on_text` as it is produced, whole characters only (a character the model spreads over several
     /// tokens is held until it is complete); `on_text` answers `false` to stop.
-    pub fn generate_with(&mut self, max_new: usize, on_text: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
+    /// With a `grammar` (GBNF, from `grammar_of`) the sampler takes only the tokens it allows and picks greedily among them.
+    pub fn generate_with(&mut self, max_new: usize, grammar: Option<&str>, on_text: &mut dyn FnMut(&str) -> bool) -> Result<(), String> {
         let vocab = self.model.vocab();
-        let mut sampler = LlamaSampler::greedy();
+        let mut sampler = match grammar {
+            Some(g) => LlamaSampler::chain_simple([LlamaSampler::grammar(&self.model, g, "root").map_err(|e| format!("the grammar of the schema cannot be used: {e}"))?, LlamaSampler::greedy()]),
+            None => LlamaSampler::greedy(),
+        };
         let mut pending: Vec<u8> = Vec::new();
         for _ in 0..max_new {
             let t = sampler.sample(&self.ctx, -1);
@@ -265,9 +269,15 @@ impl crate::turn::Generator for EngineGenerator<'_> {
             }
         }
         let read = self.runner.decoded() - before;
-        self.runner.generate_with(job.max_new, on_text)?;
+        let grammar = match &job.schema { Some(schema) => Some(grammar_of(schema)?), None => None };
+        self.runner.generate_with(job.max_new, grammar.as_deref(), on_text)?;
         Ok(Usage { read, loaded, generated: self.runner.decoded() - before - read })
     }
+}
+
+/// The grammar (GBNF) llama.cpp makes of a JSON Schema given as text; why it cannot when the text is no schema it understands.
+pub fn grammar_of(schema: &str) -> Result<String, String> {
+    llama_cpp_2::json_schema_to_grammar(schema).map_err(|e| format!("the schema cannot be turned into a grammar: {e}"))
 }
 
 /// How many tokens two sequences share from the start.

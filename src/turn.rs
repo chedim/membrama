@@ -35,6 +35,8 @@ pub struct Job {
     pub max_new: usize,
     /// Set for a chat request: the format the model writes its tool calls in, when it is known. The reply then says why it stopped and carries the calls.
     pub chat: Option<Option<Format>>,
+    /// The JSON Schema (as JSON text) the answer must follow, from `settings.schema` of a chat request: the sampler is held to its grammar.
+    pub schema: Option<String>,
 }
 
 /// Which parts are served from banks: every entity part when there are at most `max_banks` of them, else none. All or nothing, because a bank
@@ -104,7 +106,7 @@ fn read_request(peer: &Peer, eid: &str, id: &str, generator: &dyn Generator) -> 
         };
         out.push(Part { kind, text });
     }
-    Ok(Read::Ready(Job { id: id.to_string(), server: server.as_str().unwrap_or_default().to_string(), parts: out, max_new: max_new as usize, chat: None }))
+    Ok(Read::Ready(Job { id: id.to_string(), server: server.as_str().unwrap_or_default().to_string(), parts: out, max_new: max_new as usize, chat: None, schema: None }))
 }
 
 /// A chat request: `messages` (the ids of `membrane::LlmMsg:<id>:<n>` nodes: `role`, `content` (a string), and `tool_calls` on an assistant message that made calls) and
@@ -129,7 +131,7 @@ fn read_chat(peer: &Peer, eid: &str, id: &str, generator: &dyn Generator) -> Res
     if !tools.is_empty() && format.is_none() { return Ok(Read::Failed("tools are not supported for this model: the format its replies use for tool calls is not known".into())) }
     let opts = Options { add_generation_prompt: true, enable_thinking: settings.get("enable_thinking").and_then(J::as_bool) };
     let text = match render(&template, &messages, &tools, &opts) { Ok(t) => t, Err(e) => return Ok(Read::Failed(e)) };
-    Ok(Read::Ready(Job { id: id.to_string(), server: server.as_str().unwrap_or_default().to_string(), parts: vec![Part { kind: PartKind::Text, text }], max_new: max_new as usize, chat: Some(format) }))
+    Ok(Read::Ready(Job { id: id.to_string(), server: server.as_str().unwrap_or_default().to_string(), parts: vec![Part { kind: PartKind::Text, text }], max_new: max_new as usize, chat: Some(format), schema: settings.get("schema").map(J::to_string) }))
 }
 
 impl Handler {

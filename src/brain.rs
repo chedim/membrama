@@ -791,7 +791,7 @@ impl Model for TemplateModel<'_> {
         let format = detect_format(&template);
         if !tools.is_empty() && format.is_none() { return Err("tools are not supported for this model: the format its replies use for tool calls is not known".into()); }
         let text = render(&template, messages, tools, &Options { add_generation_prompt: true, enable_thinking: None })?;
-        let job = Job { id: "loop".into(), server: String::new(), parts: vec![Part { kind: PartKind::Text, text }], max_new: self.max_new, chat: Some(format) };
+        let job = Job { id: "loop".into(), server: String::new(), parts: vec![Part { kind: PartKind::Text, text }], max_new: self.max_new, chat: Some(format), schema: None };
         let mut said = String::new();
         self.generator.generate(&job, &mut |piece: &str| { said.push_str(piece); on_text(piece); true })?;
         match format {

@@ -12,11 +12,12 @@ const TMPL: &str = "{%- for m in messages %}<|{{ m.role }}|>{{ m.content }}{%- i
 const PLAIN: &str = "{%- for m in messages %}<|{{ m.role }}|>{{ m.content }}\n{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}";
 
 #[derive(Default)]
-struct Gen { template: Option<String>, reply: Vec<String>, seen: Vec<String> }
+struct Gen { template: Option<String>, reply: Vec<String>, seen: Vec<String>, schemas: Vec<Option<String>> }
 impl Generator for Gen {
     fn chat_template(&self) -> Option<String> { self.template.clone() }
     fn generate(&mut self, job: &Job, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Usage, String> {
         self.seen.push(job.parts.iter().map(|p| p.text.as_str()).collect());
+        self.schemas.push(job.schema.clone());
         for p in &self.reply { if !on_text(p) { break; } }
         Ok(Usage::default())
     }
@@ -113,4 +114,19 @@ fn a_chat_request_waits_for_a_missing_message_and_needs_max_new() {
     msg(&mut seat, "2", 0, "user", json!("hi")); chat(&mut seat, "2", 1, 0, json!({}));
     ticks(&mut h, &mut peer, &mut g);
     assert_eq!(cell(&seat.reader(), "membrama::Reply:2", "state"), Some(json!("error")));
+}
+
+#[test]
+fn the_schema_of_the_settings_goes_to_the_generator_as_json_text_and_no_schema_means_none() {
+    let schema = json!({"type": "array", "items": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 3}});
+    let (mut seat, mut peer, mut h) = started("c9");
+    msg(&mut seat, "1", 0, "user", json!("hi"));
+    chat(&mut seat, "1", 1, 0, json!({"max_new": 8, "schema": schema}));
+    msg(&mut seat, "2", 0, "user", json!("hi"));
+    chat(&mut seat, "2", 1, 0, json!({"max_new": 8}));
+    let mut g = Gen { template: Some(TMPL.into()), reply: vec!["[]".into()], ..Default::default() };
+    ticks(&mut h, &mut peer, &mut g);
+    assert_eq!(g.schemas.len(), 2);
+    let got: Vec<Option<Value>> = g.schemas.iter().map(|s| s.as_ref().map(|t| serde_json::from_str(t).unwrap())).collect();
+    assert!(got.contains(&Some(schema)) && got.contains(&None), "{got:?}");
 }

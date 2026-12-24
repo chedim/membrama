@@ -13,7 +13,7 @@ minijinja = { version = "=3.1.0", features = ["json", "serde", "preserve_order"]
 minijinja-contrib = { version = "=3.1.0", features = ["pycompat"] }
 graphlink-core = "=0.1.8"
 graphlink-shm = "=0.1.8"
-llama-cpp-2 = { version = "=0.1.161", default-features = false }
+llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["common"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["metal"] }
+llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["metal", "common"] }

@@ -68,6 +68,10 @@ The seat sends OpenAI-shaped messages and tools; the model needs its own prompt 
 
 Reading the model's tool calls back out of its reply (`src/toolcall.rs`): the formats differ by model family, and the one known is the Hermes style (`<tool_call>{json}</tool_call>`, which Qwen3 and others use). `detect_format` recognizes it from the model's own template; a model whose format is not recognized gets its tools refused with an error, never a guess. A call that is not JSON, has no name, or is cut off inside the call is an error that says so, not half a call. Arguments left out are `{}`, and arguments written as a JSON text are read. llama.cpp has a universal parser in C++ that the Rust crate does not expose; adding more formats means adding entries here.
 
+## An answer that follows a schema
+
+A chat request whose `settings` carry `schema` (a JSON Schema, as the seat writes it for a stage that wants a list of argument lists) is answered by a model that cannot leave it: the schema is turned into a grammar with llama.cpp's own converter (`json_schema_to_grammar`, the `common` feature of `llama-cpp-2`) and the sampler takes only the tokens the grammar allows, then picks greedily among them. A request without `schema` samples as before. A schema the converter cannot read fails the request with the reason (the reply says `error`), as any request that cannot be run does. The schema is never cut or changed here: what the seat wrote is what the model follows.
+
 ## What the model's probabilities tell
 
 `Runner::score(target)` returns the bits the model needs for each token of a text after the text the live sequence holds (`-log2 p`). It is the first piece of using the model's own probabilities (docs only for now: no request kind yet).
