@@ -1,6 +1,6 @@
 //! The loop (docs/design.md, "The loop"): membrama as an always-on co-processor on its own clock. It reads the seat's boundary log through the seat's LogView
 //! (it asks by writing its own `membrama::LogAsk:main`, and reads `rows`: pointers, never values), builds its own step prompt (the doctrine, a node of the seat's
-//! that the operator can edit, and the delta rows), calls its model, and acts with four tools over the link: write (`wr`), read (from the cells the seat publishes), alarm and run_cliff.
+//! that the operator can edit, and the delta rows), calls its model, and acts with four tools over the link: write (`wr`), read (from the values the seat exports), alarm and run_cliff.
 //! Sans-I/O like the rest of the peer: `tick` is called by whoever owns the thread. A step is a few model calls (a round each, bounded by the owner) and
 //! nothing is kept from one step to the next: doctrine + delta is the whole contract.
 use crate::peer::{Peer, Seen};
@@ -65,7 +65,7 @@ const PUB_SUMMARY_CAP: usize = 1200;
 /// The most carried turns `Window:main.recent` shows (the newest).
 const PUB_RECENT: usize = 6;
 const ASK_ID: &str = "membrama::LogAsk:main";
-/// The seat's banners, read from their cells: the main one is `membrane::Banner:admin:main` (`text`), the others are `membrane::Banner:<name>` (their `text` shows their `words`).
+/// The seat's banners, read from their values: the main one is `membrane::Banner:admin:main` (`text`), the others are `membrane::Banner:<name>` (their `text` shows their `words`).
 const BANNERS: &str = "membrane::Banner:";
 const MAIN_BANNER: &str = "membrane::Banner:admin:main";
 /// The result of a write to a node and property this step has already written.
@@ -226,7 +226,7 @@ impl Brain {
         if !self.subscribed {
             peer.subscribe(Target::Id(format!("membrane::LogView:{}", self.ns)), None)?;
             peer.subscribe(Target::Id(DOCTRINE_ID.into()), None)?;
-            if peer.speaks_v2() { peer.read_req(DOCTRINE_ID, &[])?; }
+            peer.read_req(DOCTRINE_ID, &[])?;
             peer.subscribe(Target::Prefix(BANNERS.into()), None)?;
             for (pack, text, what) in [(GUARD_PACK, guard_pack(&self.ns), "the guard pack"), (VIEWER_PACK, viewer_pack(&self.ns), "the log tab pack")] {
                 let wid = peer.write(&format!("Pack:{pack}"), "text", &json!(text))?;
@@ -282,7 +282,7 @@ impl Brain {
         Ok(())
     }
 
-    /// The banner as the chat shows it to the model: the main banner's `text`, then the other banners' `text` in the order of their ids, the non-empty ones, one per line. Read from the cells
+    /// The banner as the chat shows it to the model: the main banner's `text`, then the other banners' `text` in the order of their ids, the non-empty ones, one per line. Read from the values
     /// the seat publishes, so the model's own edits of its banner show in the next step.
     fn banner(&self, peer: &Peer) -> Result<String, String> {
         let mut main = String::new();
@@ -412,14 +412,13 @@ impl Brain {
         };
         if let Some(h) = head { self.chat_add(peer, &format!("\u{2500}\u{2500} step {} \u{2500}\u{2500}\n{h}", self.steps + 1))?; }
         let Some(step) = &mut self.step else { return Ok(()) };
-        // the round so far goes to `live` with every piece the model writes (as the chat turn handler publishes each chunk, src/turn.rs), the tail kept when it would not fit the peer's cell
-        let cap = peer.val_cap() as usize;
+        // the round so far goes to `live` with every piece the model writes (as the chat turn handler publishes the reply, src/turn.rs)
         let mut live = String::new();
         let mut live_err: Option<String> = None;
         let mut pump_err: Option<String> = None;
         let result = model.step_live(&step.messages, &self.tools, &mut |piece: &str| {
             live.push_str(piece);
-            if live_err.is_none() { if let Err(e) = peer.publish(LOOP_ID, "live", &json!(live_tail(&live, cap))) { live_err = Some(e); } }
+            if live_err.is_none() { if let Err(e) = peer.publish(LOOP_ID, "live", &json!(live)) { live_err = Some(e); } }
             if pump_err.is_none() { if let Err(e) = peer.pump_during_generation() { pump_err = Some(e); } }
         });
         if let Some(e) = pump_err { return Err(e); }
@@ -502,17 +501,10 @@ impl Brain {
         step.wrote.iter().any(|(i, p)| i == id && p == prop)
     }
 
-    /// Adds to the raw chat and publishes it (`chat`) when it changed: all of it, or its tail after a marker line when it would not fit the peer's cell. What is kept in memory is bounded by the cell too.
+    /// Adds to the raw chat and publishes it (`chat`) when it changed: all of it, whatever its size.
     fn chat_add(&mut self, peer: &mut Peer, text: &str) -> Result<(), String> {
-        let cap = peer.val_cap() as usize;
         self.chat.push_str(text);
-        if self.chat.len() > cap * 2 {
-            let mut from = self.chat.len() - cap;
-            while !self.chat.is_char_boundary(from) { from += 1; }
-            self.chat.drain(..from);
-        }
-        let shown = live_tail(&self.chat, cap);
-        if self.published_chat.as_deref() != Some(shown.as_str()) { peer.publish(LOOP_ID, "chat", &json!(shown))?; self.published_chat = Some(shown); }
+        if self.published_chat.as_deref() != Some(self.chat.as_str()) { peer.publish(LOOP_ID, "chat", &json!(self.chat))?; self.published_chat = Some(self.chat.clone()); }
         Ok(())
     }
 
@@ -540,17 +532,10 @@ impl Brain {
         self.show_trail(peer)
     }
 
-    /// Publishes the trail when it changed. A trail the peer's cells cannot hold gives up its oldest entries, and says how many (`{dropped: n}`).
+    /// Publishes the trail when it changed: every entry, whatever its size.
     fn show_trail(&mut self, peer: &mut Peer) -> Result<(), String> {
-        let cap = peer.val_cap() as usize;
-        let fits = |v: &[J]| serde_json::to_string(v).map_or(false, |t| t.len() <= cap);
-        let mut shown = self.trail.clone();
-        for k in 1..=self.trail.len() {
-            if fits(&shown) { break; }
-            shown = std::iter::once(json!({"dropped": k})).chain(self.trail[k..].iter().cloned()).collect();
-        }
-        let text = serde_json::to_string(&shown).unwrap_or_default();
-        if self.published_trail.as_deref() != Some(text.as_str()) { peer.publish(LOOP_ID, "trail", &J::Array(shown))?; self.published_trail = Some(text); }
+        let text = serde_json::to_string(&self.trail).unwrap_or_default();
+        if self.published_trail.as_deref() != Some(text.as_str()) { peer.publish(LOOP_ID, "trail", &J::Array(self.trail.clone()))?; self.published_trail = Some(text); }
         Ok(())
     }
 
@@ -603,7 +588,7 @@ impl Brain {
         self.show_waiting(peer)?;
         self.steps += 1;
         peer.publish(LOOP_ID, "steps", &json!(self.steps))?;
-        if let Some(t) = said { peer.publish(LOOP_ID, "said", &json!(live_tail(&strip_thinking(&t), peer.val_cap() as usize)))?; }   // without its thinking block; longer than the cell: its tail, as `live` does; a write that cannot fit must not end the loop
+        if let Some(t) = said { peer.publish(LOOP_ID, "said", &json!(strip_thinking(&t)))?; }   // without its thinking block
         if !failed && self.error.is_some() { self.error = None; peer.publish(LOOP_ID, "error", &J::Null)?; }
         Ok(())
     }
@@ -765,20 +750,6 @@ fn window_line(m: &J) -> String {
     let mut s: String = format!("{role}: {content}");
     if s.chars().count() > 200 { s = s.chars().take(200).collect(); s.push('…'); }
     s
-}
-
-/// What shows of the round's text so far in a cell of `cap` bytes (its JSON text, a bound on the cell's size): all of it, or its tail after a marker line.
-fn live_tail(text: &str, cap: usize) -> String {
-    let fits = |t: &str| serde_json::to_string(t).map_or(false, |j| j.len() <= cap);
-    if fits(text) { return text.to_string(); }
-    const MARK: &str = "[\u{2026}earlier text dropped]\n";
-    let mut start = text.len().saturating_sub(cap.saturating_sub(MARK.len() + 2));
-    loop {
-        while start < text.len() && !text.is_char_boundary(start) { start += 1; }
-        let shown = format!("{MARK}{}", &text[start..]);
-        if fits(&shown) || start >= text.len() { return shown; }
-        start += (serde_json::to_string(&shown).map_or(0, |j| j.len()) - cap).max(1);
-    }
 }
 
 /// The real model of the loop: a `Generator` with the model's own chat template. The step is rendered with it, run with the owner's `max_new`, and the tool calls are read out of the reply.

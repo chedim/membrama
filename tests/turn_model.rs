@@ -50,8 +50,8 @@ fn ask(seat: &mut FakeSeat, id: &str, entities: &[(&str, &str, &str)], question:
     seat.put(&req, "server", json!("membrama")); seat.put(&req, "parts", json!(ids)); seat.put(&req, "settings", json!({"max_new": 12}));
 }
 
-fn answer(r: &graphlink_shm::cells::CellsReader, id: &str) -> String { cell(r, &format!("membrama::Chunk:{id}:0"), "text").map(|v| v.as_str().unwrap().to_lowercase()).unwrap_or_default() }
-fn usage(r: &graphlink_shm::cells::CellsReader, id: &str, what: &str) -> u64 { cell(r, &format!("membrama::Reply:{id}"), "usage").unwrap()[what].as_u64().unwrap() }
+fn answer(r: &common::Reader, id: &str) -> String { cell(r, &format!("membrama::Chunk:{id}:0"), "text").map(|v| v.as_str().unwrap().to_lowercase()).unwrap_or_default() }
+fn usage(r: &common::Reader, id: &str, what: &str) -> u64 { cell(r, &format!("membrama::Reply:{id}"), "usage").unwrap()[what].as_u64().unwrap() }
 
 fn an_entity_part_is_banked_once_and_served_from_the_bank_after(backend: &LlamaBackend, model: &LlamaModel) {
     let mut gen = EngineGenerator::new(Runner::new(model, backend, 2048).expect("runner"), "test-model", 100_000_000, 1);

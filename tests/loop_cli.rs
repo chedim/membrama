@@ -3,7 +3,7 @@ use membrama::brain::{BrainConfig, Start};
 use membrama::cli::parse;
 
 fn base() -> Vec<String> {
-    "--peer membrama --ns membrama --model /m/qwen3.gguf --n-ctx 2048 --slots 256 --key-cap 128 --val-cap 4096 --epoch 1 --spins 1000000 --depth 32 --bank-cap 2000000000"
+    "--peer membrama --ns membrama --model /m/qwen3.gguf --n-ctx 2048 --bank-cap 2000000000 --queue-bytes 1048576 --window 64 --stall-s 60 --reassembly-bytes 1048576"
         .split(' ').map(String::from).collect()
 }
 fn with_loop(skip: Option<&str>) -> Vec<String> {

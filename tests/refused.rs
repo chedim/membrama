@@ -1,4 +1,4 @@
-//! A value the seat's table could not store is a `Refused` cell, and membrama must say so in its reply (an error that names the cell and the reason) instead of waiting for a value that will never come.
+//! A value the seat refused to export is a refused entity, and membrama must say so in its reply (an error that names the node, the prop and the reason) instead of waiting for a value that will never come.
 mod common;
 use common::{cell, FakeSeat};
 use membrama::peer::Peer;
@@ -72,14 +72,14 @@ fn tool_calls_the_seat_could_not_store_are_an_error_and_not_dropped_from_the_his
 fn a_list_of_messages_the_seat_could_not_store_is_an_error_reply() {
     let (mut seat, mut peer, mut h) = started("x5");
     let r = "membrane::LlmRequest:1";
-    seat.put(r, "server", json!("membrama")); seat.refuse(r, "messages", WHY); seat.put(r, "settings", json!({"max_new": 4}));
+    seat.put(r, "server", json!("membrama")); seat.put(r, "settings", json!({"max_new": 4})); seat.refuse(r, "messages", WHY);   // a refusal is of the entity: it comes after the values it must not undo
     let mut g = Gen::default(); ticks(&mut h, &mut peer, &mut g);
     errored(&seat, &g, &["membrane::LlmRequest:1", "messages"]);
 }
 
 #[test]
 fn the_content_of_a_message_is_a_string_and_an_array_is_an_error() {
-    // an array of pieces is still one cell value, with the same cap: it never helped, so it is not accepted
+    // an array of pieces is not accepted: the content is a string
     let (mut seat, mut peer, mut h) = started("x6");
     let e = "membrane::LlmMsg:1:0"; seat.put(e, "role", json!("user")); seat.put(e, "content", json!(["first half, ", "second half"]));
     chat(&mut seat, 1, 0);

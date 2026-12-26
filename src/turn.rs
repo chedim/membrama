@@ -12,9 +12,6 @@ const REQUEST: &str = "membrane::LlmRequest:";
 const PART: &str = "membrane::LlmPart:";
 const MSG: &str = "membrane::LlmMsg:";
 const TOOL: &str = "membrane::LlmTool:";
-/// The header of a CBOR text string of 256 to 65535 bytes: a cell's value cap holds the whole item, so a chunk is `val_cap` minus this.
-const CBOR_TEXT_HEADER: usize = 3;
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum PartKind { Text, Entity { eid: String, version: String } }
 
@@ -55,13 +52,12 @@ pub trait Generator {
 
 #[derive(Default)]
 pub struct Handler {
-    /// the connection the seat's values were asked on (`Peer::connections`): a new one is asked again
-    subscribed_on: Option<u64>,
+    /// the seat has been asked for the requests' prefixes
+    subscribed: bool,
     /// requests already answered or running: each is run once
     started: HashSet<String>,
     /// requests that ran: request node -> its id; when the seat retires the request, the reply and its chunks are retired
     finished: HashMap<String, String>,
-    reclaim_warned: bool,
 }
 
 /// What reading a request found.
@@ -69,19 +65,19 @@ enum Read { Wait, Aborted, Failed(String), Ready(Job) }
 
 fn truthy(v: Option<&J>) -> bool { matches!(v, Some(J::Bool(true))) }
 
-/// Why a request cannot be read: a value the seat's table could not store (a `Refused` cell) never comes, so it is an error that names the cell and the reason.
+/// Why a request cannot be read: a value the seat refused to export (a refused entity) never comes, so it is an error that names the cell and the reason.
 fn refusal(eid: &str, prop: &str, why: &str) -> String {
-    format!("{eid} {prop}: the seat's table could not store it ({why}); the value size of the peer's tables must be above the largest message, tool or part")
+    format!("{eid} {prop}: the seat refused to export it ({why})")
 }
 
-/// A cell the request cannot do without: its value, `Wait` when it has not arrived, `Failed` when the seat could not store it.
+/// A cell the request cannot do without: its value, `Wait` when it has not arrived, `Failed` when the seat refused to export it.
 macro_rules! need {
     ($peer:expr, $eid:expr, $prop:expr) => {
         match $peer.seen($eid, $prop)? { Seen::Live(v) => v, Seen::Absent => return Ok(Read::Wait), Seen::Refused(why) => return Ok(Read::Failed(refusal($eid, $prop, &why))) }
     };
 }
 
-/// A cell that may be left out: its value, or none; but one the seat could not store is an error (it must not be silently dropped from what the model is told).
+/// A cell that may be left out: its value, or none; but one the seat refused to export is an error (it must not be silently dropped from what the model is told).
 macro_rules! maybe {
     ($peer:expr, $eid:expr, $prop:expr) => {
         match $peer.seen($eid, $prop)? { Seen::Live(v) => Some(v), Seen::Absent => None, Seen::Refused(why) => return Ok(Read::Failed(refusal($eid, $prop, &why))) }
@@ -118,7 +114,7 @@ fn read_chat(peer: &Peer, eid: &str, id: &str, generator: &dyn Generator) -> Res
     let mut messages = Vec::new();
     for mid in message_ids.as_array().into_iter().flatten().filter_map(J::as_str) {
         let role = need!(peer, mid, "role"); let content = need!(peer, mid, "content");
-        let Some(text) = content.as_str() else { return Ok(Read::Failed(format!("{mid} content: it must be a string (a value is one cell, whatever it holds)"))) };
+        let Some(text) = content.as_str() else { return Ok(Read::Failed(format!("{mid} content: it must be a string (a string)"))) };
         let mut m = json!({"role": role, "content": text});
         if let Some(calls) = maybe!(peer, mid, "tool_calls") { m["tool_calls"] = calls; }
         messages.push(m);
@@ -142,16 +138,15 @@ impl Handler {
     pub fn tick(&mut self, peer: &mut Peer, generator: &mut dyn Generator) -> Result<Vec<Event>, String> {
         let mut events = peer.poll()?;
         if !peer.is_open() { return Ok(events); }
-        let seen_removals = peer.before();   // the seat's removals counted before this turn's reading, acknowledged after it
-        if self.subscribed_on != Some(peer.connections()) && peer.is_open() {
+        if !self.subscribed {
             peer.subscribe(Target::Prefix(REQUEST.into()), None)?;
             peer.subscribe(Target::Prefix(PART.into()), None)?;
             peer.subscribe(Target::Prefix(MSG.into()), None)?;
             peer.subscribe(Target::Prefix(TOOL.into()), None)?;
-            self.subscribed_on = Some(peer.connections());
+            self.subscribed = true;
         }
         let ids: BTreeMap<String, String> = peer.scan_ids(REQUEST)?.into_iter().map(|eid| { let id = eid[REQUEST.len()..].to_string(); (eid, id) }).collect();
-        // a request the seat has retired: its reply and chunks are retired too (their cells become Gone, and their slots can be reused once the seat has acknowledged)
+        // a request the seat has retired: its reply and chunks are retired too (the seat is told they are gone)
         let retired: Vec<String> = self.finished.keys().filter(|e| !ids.contains_key(*e)).cloned().collect();
         for e in retired {
             if let Some(id) = self.finished.remove(&e) { peer.retire(&reply(peer, &id))?; peer.retire_prefix(&format!("{}::Chunk:{id}:", peer.ns()))?; }
@@ -168,11 +163,7 @@ impl Handler {
                 Read::Ready(job) => { self.started.insert(eid.clone()); self.finished.insert(eid.clone(), id.clone()); run(peer, generator, &eid, &job)?; }
             }
         }
-        // say the seat's removals have been seen and take the slots the seat has acknowledged; a table with no slot left for the acknowledgement is said once and tried again next turn
-        if let Err(e) = peer.after(seen_removals) {
-            if peer.speaks_v2() { return Err(e); }
-            if !self.reclaim_warned { self.reclaim_warned = true; eprintln!("membrama: reclaiming slots: {e}"); }
-        }
+        peer.drive()?;   // what this turn changed goes out now
         events.extend(peer.take_deferred());
         Ok(events)
     }
@@ -196,27 +187,15 @@ fn run(peer: &mut Peer, generator: &mut dyn Generator, request: &str, job: &Job)
     let r = reply(peer, &job.id);
     peer.publish(&r, "chunks", &json!(0))?;
     peer.publish(&r, "state", &json!("running"))?;
-    let cap = (peer.val_cap() as usize).saturating_sub(CBOR_TEXT_HEADER);
-    let mut chunks = 0usize;       // chunk nodes started
-    let mut current = String::new();
+    let mut chunks = 0usize;       // 1 once the model has written anything: the reply's text is one node, rewritten as it grows
     let mut failed: Option<String> = None;
     let mut transport_failed: Option<String> = None;
     let mut aborted = false;
     let mut full = String::new();   // everything the model wrote: a chat reply is parsed for tool calls at the end
     let result = generator.generate(job, &mut |piece: &str| {
         full.push_str(piece);
-        let mut rest = piece;
-        while !rest.is_empty() {
-            // the longest start of `rest` that fits the room left in this chunk, cut on a character
-            let room = cap - current.len();
-            let take = rest.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|end| *end <= room).last().unwrap_or(0);
-            if take == 0 && current.is_empty() { failed = Some(format!("a chunk of {cap} bytes cannot hold one character")); return false; }
-            if take == 0 { chunks += 1; current.clear(); continue; }   // the chunk is full: the next text starts the next node
-            if chunks == 0 { chunks = 1; }
-            current.push_str(&rest[..take]);
-            rest = &rest[take..];
-            if let Err(e) = peer.publish(&chunk(peer, &job.id, chunks - 1), "text", &json!(current)).and_then(|_| peer.publish(&r, "chunks", &json!(chunks))) { failed = Some(e); return false; }
-        }
+        chunks = 1;
+        if let Err(e) = peer.publish(&chunk(peer, &job.id, 0), "text", &json!(full)).and_then(|_| peer.publish(&r, "chunks", &json!(chunks))) { failed = Some(e); return false; }
         if let Err(e) = peer.pump_during_generation() { transport_failed = Some(e); return false; }
         match peer.read(request, "abort") { Ok(v) if truthy(v.as_ref()) => { aborted = true; false } Ok(_) => true, Err(e) => { failed = Some(e); false } }
     });

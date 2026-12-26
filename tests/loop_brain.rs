@@ -3,11 +3,9 @@
 //! the step is told, what the tools do on the link, what is visible when something fails. It proves nothing about what a real model writes in answer, about the
 //! seat's real LogView or write gate (cliffvm), or about the packs running in a real engine.
 mod common;
-use common::{cell, FakeSeat};
-use graphlink_core::frame::{Op, Target};
+use common::{cell, FakeSeat, Reader};
+use graphlink_core::frame::{Op, Target, ValBody};
 use graphlink_core::link::Event;
-use graphlink_core::transport::Transport;
-use graphlink_shm::cells::CellsReader;
 use membrama::brain::*;
 use membrama::peer::Peer;
 use membrama::toolcall::ToolCall;
@@ -28,9 +26,9 @@ struct Sim {
     refuse_for: Option<String>,
     /// the seat's Cliff runner answers a read-shaped clifflet with this error instead of its value
     cliff_error: Option<String>,
-    reader: Option<CellsReader>,
     served_n: f64,
-    /// the LogView's page does not fit the peer's table: the cell is Refused, as the seat's driver writes it
+    answered: f64,
+    /// the LogView's page does not fit the peer's table: the seat refuses it
     rows_too_big: bool,
 }
 
@@ -38,7 +36,7 @@ impl Sim {
     fn new(tag: &str, doctrine: Option<&str>) -> (Sim, Peer) {
         let seat = FakeSeat::start(tag);
         let mut peer = seat.peer();
-        let mut sim = Sim { seat, nodes: HashMap::new(), journal: vec![], writes: vec![], subs: vec![], prefix_subs: vec![], refuse: None, refuse_for: None, cliff_error: None, reader: None, served_n: -1.0, rows_too_big: false };
+        let mut sim = Sim { seat, nodes: HashMap::new(), journal: vec![], writes: vec![], subs: vec![], prefix_subs: vec![], refuse: None, refuse_for: None, cliff_error: None, served_n: -1.0, answered: 0.0, rows_too_big: false };
         if let Some(d) = doctrine { sim.nodes.entry(DOCTRINE_ID.into()).or_default().insert("text".into(), json!(d)); }
         sim.pump(&mut peer);
         (sim, peer)
@@ -92,35 +90,37 @@ impl Sim {
                 if id.starts_with("membrane::Cliff:") && prop == "code" { self.run_read_clifflet(&id, value.as_str().unwrap_or("")); }
                 out.push(Op::Res { wid, refused: None });
             }
-            // the real seat answers `wr` and publishes what is subscribed; it does not answer `read` or `query` ops (cliffvm peers.rs)
+            // the seat answers a `read` with the node's props, or `gone` when there is no such node; it does not answer `query` ops
+            Op::Read { id, rid, .. } => {
+                self.answered += 1.0;
+                let body = match self.nodes.get(&id) { Some(m) => ValBody::Props(J::Object(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())), None => ValBody::Gone };
+                out.push(Op::Val { id, r: 1e6 + self.answered, t: None, rid: Some(rid), body });
+            }
             _ => {}
         }
     }
     /// the LogView: answers an ask (a new `n` in the peer's own `LogAsk:main`) with the page from `from`
     fn serve_log(&mut self) {
-        if self.reader.is_none() { self.reader = CellsReader::attach(format!("/gl-{}-pc", self.seat.name)).ok(); }
-        let Some(r) = &self.reader else { return };
-        let Some(n) = cell(r, "membrama::LogAsk:main", "n").and_then(|v| v.as_f64()) else { return };
+        let r = self.seat.reader();
+        let Some(n) = cell(&r, "membrama::LogAsk:main", "n").and_then(|v| v.as_f64()) else { return };
         if n == self.served_n { return; }
         self.served_n = n;
-        let from = cell(r, "membrama::LogAsk:main", "from").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let from = cell(&r, "membrama::LogAsk:main", "from").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let rows: Vec<J> = self.journal.iter().skip(from).take(200).cloned().collect();
         let next = from + rows.len();
         let head = if self.journal.is_empty() { J::Null } else { json!(self.journal.len() - 1) };
-        if self.rows_too_big { self.seat.refuse(LOGVIEW, "rows", "value is 31000 bytes, the table's value size is 4096"); } else { self.seat.put(LOGVIEW, "rows", json!(rows)); }
+        if !self.rows_too_big { self.seat.put(LOGVIEW, "rows", json!(rows)); }
         self.seat.put(LOGVIEW, "next", json!(next));
         self.seat.put(LOGVIEW, "head", head);
+        if self.rows_too_big { self.seat.refuse(LOGVIEW, "rows", "value is 31000 bytes, the seat's limit is lower"); }
     }
     /// one turn of the seat, then the peer's turn: the events the peer got
     fn pump(&mut self, peer: &mut Peer) -> Vec<Event> {
         let mut out = Vec::new();
-        while let Some(f) = self.seat.ctl.recv().unwrap() {
-            let (events, reply) = self.seat.link.receive(f);
-            if let Some(r) = reply { self.seat.ctl.send(&r).unwrap(); }
-            for e in events { if let Event::Op(op) = e { self.on_op(op, &mut out); } }
-        }
+        self.seat.step();
+        for e in self.seat.take_events() { if let Event::Op(op) = e { self.on_op(op, &mut out); } }
         self.serve_log();
-        if !out.is_empty() { let fr = self.seat.link.send(out).unwrap(); self.seat.ctl.send(&fr).unwrap(); }
+        if !out.is_empty() { self.seat.send(out); }
         peer.poll().unwrap()
     }
     fn written(&self, eid: &str, prop: &str) -> Vec<J> { self.writes.iter().filter(|w| w.0 == eid && w.1 == prop).map(|w| w.2.clone()).collect() }
@@ -591,9 +591,8 @@ fn with_no_doctrine_on_the_seat_the_step_waits_with_the_lines_kept_and_the_error
 #[test]
 fn a_log_page_too_big_for_the_peer_is_an_error_in_plain_words() {
     let mut r = Rig::new("l20", Some("d"), BrainConfig { start: Start::Beginning, ..cfg() });
-    r.drive(4);
-    r.sim.rows_too_big = true;
-    r.drive(6);
+    r.sim.rows_too_big = true;   // from the first page: the library keeps the values it already holds when a later one is refused
+    r.drive(10);
     let e = r.error().expect("visible");
     assert!(e.to_lowercase().contains("log"), "{e}");
     for word in ["slot", "ring", "cell", "revision", "table"] { assert!(!e.to_lowercase().contains(word), "mechanics must not leak ({word}): {e}"); }
@@ -788,7 +787,7 @@ fn the_trail_is_the_last_step_only_and_a_call_not_run_at_the_round_limit_is_in_i
 }
 
 #[test]
-fn a_trail_that_does_not_fit_the_peers_cell_drops_the_oldest_entries_and_says_how_many() {
+fn a_trail_keeps_every_entry_whatever_its_size() {
     let mut r = Rig::new("t3", Some("d"), BrainConfig { max_rounds: 40, ..cfg() });
     r.drive(4);
     let big = "y".repeat(1000);
@@ -796,9 +795,9 @@ fn a_trail_that_does_not_fit_the_peers_cell_drops_the_oldest_entries_and_says_ho
     r.sim.ext("Message:1", "text", "x");
     r.drive(60);
     let t = trail(&r);
-    assert!(t[0]["dropped"].as_u64().unwrap() > 0, "{:?}", t.first());
-    assert!(serde_json::to_string(&t).unwrap().len() <= r.peer.val_cap() as usize);
-    assert!(t.last().unwrap()["text"] == "ok" && t.iter().any(|e| e["tool"] == "write"), "the newest entries are kept");
+    assert!(t.iter().all(|e| e.get("dropped").is_none()), "nothing is given up: {:?}", t.first());
+    assert!(serde_json::to_string(&t).unwrap().len() > 8000);
+    assert!(t.last().unwrap()["text"] == "ok" && t.iter().filter(|e| e["tool"] == "write").count() == 8, "every call is there");
 }
 
 // ---- the banner, the tool rows and the skip rule
@@ -951,11 +950,10 @@ fn a_second_write_to_the_same_node_and_property_in_one_step_is_skipped_with_no_w
 // ---- the live view of the round being generated: `Loop:main.live`
 
 /// A model that writes its round in pieces and looks at the loop's `live` cell after each one, as the seat would between two of its turns.
-struct Chunked { pieces: Vec<String>, reader: Option<CellsReader>, name: String, partials: Vec<String> }
+struct Chunked { pieces: Vec<String>, reader: Option<Reader>, partials: Vec<String> }
 impl Model for Chunked {
     fn step(&mut self, _m: &[J], _t: &[J]) -> Result<Reply, String> { self.step_live(_m, _t, &mut |_| {}) }
     fn step_live(&mut self, _m: &[J], _t: &[J], on_text: &mut dyn FnMut(&str)) -> Result<Reply, String> {
-        if self.reader.is_none() { self.reader = CellsReader::attach(format!("/gl-{}-pc", self.name)).ok(); }
         for p in self.pieces.clone() {
             on_text(&p);
             self.partials.push(cell(self.reader.as_ref().unwrap(), LOOP_ID, "live").and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "<none>".into()));
@@ -967,7 +965,7 @@ impl Model for Chunked {
 fn live_rig(tag: &str, pieces: Vec<String>) -> (Sim, Peer, Brain, Chunked) {
     let (mut sim, mut peer) = Sim::new(tag, Some("d"));
     let mut brain = Brain::new(cfg(), "membrama");
-    let mut model = Chunked { pieces, reader: None, name: sim.seat.name.clone(), partials: vec![] };
+    let mut model = Chunked { pieces, reader: Some(sim.seat.reader()), partials: vec![] };
     for i in 0..4 { let ev = sim.pump(&mut peer); brain.tick(&mut peer, &mut model, &ev, 1_000 + i * 10).unwrap(); }
     (sim, peer, brain, model)
 }
@@ -982,15 +980,13 @@ fn the_text_of_the_round_so_far_is_published_as_it_grows_and_cleared_when_the_ro
 }
 
 #[test]
-fn the_live_text_never_exceeds_the_peers_cell_and_keeps_the_tail_after_a_marker() {
-    let cap = membrama::peer::Numbers { slots: 0, key_cap: 0, val_cap: 4096, epoch: 0, spins: 0, depth: 0 }.val_cap as usize;
+fn the_live_text_is_shown_whole_whatever_its_size() {
     let piece = "abcdefghij".repeat(150);
     let (mut sim, mut peer, mut brain, mut model) = live_rig("v2", vec![piece.clone(), piece.clone(), piece.clone(), piece.clone(), "THE-END".into()]);
     sim.ext("Message:1", "text", "x");
     for i in 0..6 { let ev = sim.pump(&mut peer); brain.tick(&mut peer, &mut model, &ev, 2_000 + i * 10).unwrap(); }
-    assert!(model.partials.iter().all(|p| serde_json::to_string(p).unwrap().len() <= cap), "never above val_cap");
     let last = model.partials.last().unwrap();
-    assert!(last.starts_with("[\u{2026}earlier text dropped]\n") && last.ends_with("THE-END"), "{}", &last[..40]);
+    assert_eq!(last, &format!("{}THE-END", piece.repeat(4)), "all of it, no marker, no cut");
 }
 
 // ---- the raw chat with the model: `Loop:main.chat`
@@ -1013,16 +1009,15 @@ fn the_chat_is_the_raw_exchange_prompt_reply_with_its_thinking_calls_and_results
 }
 
 #[test]
-fn the_chat_keeps_earlier_steps_and_drops_the_oldest_text_first_when_the_cell_is_full() {
+fn the_chat_keeps_every_step_in_order() {
     let mut r = Rig::new("rc2", Some("d"), cfg());
     r.drive(4);
     for k in 0..40 { r.model.script.push_back(Ok(Reply { text: format!("answer-{k}-{}", "z".repeat(300)), tool_calls: vec![] })); }
     for k in 0..40 { r.sim.ext(&format!("Message:{k}"), "text", "x"); r.drive(6); }
     let c = chat(&r);
-    assert!(serde_json::to_string(&c).unwrap().len() <= r.peer.val_cap() as usize, "never above val_cap");
-    assert!(c.starts_with("[\u{2026}earlier text dropped]\n"), "{}", &c[..40.min(c.len())]);
-    assert!(c.contains("answer-39-"), "the newest is kept");
-    assert!(!c.contains("answer-0-"), "the oldest went first");
+    assert!(c.len() > 12_000, "more than the old tables held");
+    assert!(!c.contains("earlier text dropped"), "nothing is cut");
+    assert!(c.find("answer-0-").unwrap() < c.find("answer-39-").unwrap(), "in the order they happened");
 }
 
 

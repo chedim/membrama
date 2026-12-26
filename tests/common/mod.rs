@@ -1,94 +1,72 @@
-//! Shared by the tests that play the seat: it makes the control rings and its cell table first and sends its hello before the peer starts,
-//! the way the seat's driver does.
+//! Shared by the tests that play the seat: the seat of graphlink's own test kit (`graphlink_shm::testing`, protocol v2: the control rings, the seat's exports and a replica of what the peer shows),
+//! behind a handle that the tests can hold twice (a model that reads what the peer shows while the peer generates).
 #![allow(dead_code)]
-use graphlink_core::frame::VERSION;
-use graphlink_core::link::{Event, Link, Me};
+use graphlink_core::frame::{Op, ValBody};
+use graphlink_core::link::Event;
 use graphlink_core::transport::Transport;
-use graphlink_shm::cells::{CellState, Cells, CellsReader, Reclaim};
-use graphlink_shm::{remove_region, Shm};
-use membrama::peer::{Numbers, Peer};
+use graphlink_shm::testing::{FakeSeat as Kit, PARAMS};
+use graphlink_shm::v2::V2Params;
+use membrama::peer::Peer;
 use serde_json::Value as J;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::rc::Rc;
 
-pub const NUMBERS: Numbers = Numbers { slots: 64, key_cap: 128, val_cap: 4096, epoch: 1, spins: 1_000_000, depth: 32 };
-pub fn key(eid: &str, prop: &str) -> String { format!("{eid}\u{1}{prop}") }
+struct Inner { kit: Kit, queue: Vec<Event> }
+impl Inner {
+    fn step(&mut self) { let e = self.kit.step(); self.queue.extend(e); }
+}
 
-pub struct FakeSeat { pub name: String, pub ctl: Shm, pub table: Cells, pub link: Link, revs: HashMap<String, f64>, rec: Reclaim }
+#[derive(Clone)]
+pub struct FakeSeat { pub name: String, inner: Rc<RefCell<Inner>> }
 
 impl FakeSeat {
-    pub fn start(tag: &str) -> FakeSeat {
-        let name = format!("mt{}{}", std::process::id() % 100000, tag);   // a region name is at most 31 bytes: /gl-<name>-ctl
-        for r in ["ctl", "sc", "pc"] { let _ = remove_region(&format!("/gl-{name}-{r}")); }
-        let mut ctl = Shm::create(format!("/gl-{name}-ctl"), 65536).expect("rings");
-        let table = Cells::create(format!("/gl-{name}-sc"), NUMBERS.slots, NUMBERS.key_cap, NUMBERS.val_cap, 1).expect("seat table");
-        let mut link = Link::new(Me { ns: "membrane".into(), build: "fake seat".into(), epoch: 1.0, support: vec![VERSION], initiator: true });
-        ctl.send(&link.open()).unwrap();
-        FakeSeat { name, ctl, table, link, revs: HashMap::new(), rec: Reclaim::new() }
+    pub fn start(tag: &str) -> FakeSeat { FakeSeat::start_with(tag, PARAMS) }
+    pub fn start_with(tag: &str, p: V2Params) -> FakeSeat {
+        let kit = Kit::start_with("mt", tag, p);
+        FakeSeat { name: kit.name.clone(), inner: Rc::new(RefCell::new(Inner { kit, queue: Vec::new() })) }
     }
-    pub fn peer(&self) -> Peer { self.peer_with(&NUMBERS) }
-    /// the peer with its own table sized as the test says (the seat's `peers` fact would declare the same numbers)
-    pub fn peer_with(&self, n: &Numbers) -> Peer { Peer::attach(&self.name, "membrama", n).expect("peer attaches") }
+    pub fn peer(&self) -> Peer { self.peer_with(PARAMS) }
+    pub fn peer_with(&self, p: V2Params) -> Peer { Peer::attach(&self.name, "membrama", p).expect("peer attaches") }
     /// the events the seat's link produced from what the peer sent, polling both sides a few rounds
     pub fn run(&mut self, peer: &mut Peer) -> Vec<Event> {
         let mut seen = Vec::new();
         for _ in 0..20 {
             peer.poll().unwrap();
-            while let Some(f) = self.ctl.recv().unwrap() {
-                let (events, reply) = self.link.receive(f);
-                if let Some(r) = reply { self.ctl.send(&r).unwrap(); }
-                seen.extend(events);
-            }
+            self.step();
+            seen.extend(self.take_events());
         }
         seen
     }
-}
-impl FakeSeat {
-    /// The seat publishes one cell (the next revision of it).
-    pub fn put(&mut self, eid: &str, prop: &str, value: J) {
-        let k = key(eid, prop);
-        let rev = self.revs.get(&k).copied().unwrap_or(0.0) + 1.0;
-        self.table.put(&k, rev, &value).unwrap();
-        self.revs.insert(k, rev);
+    /// the seat's turn: take what the peer sent, send what changed
+    pub fn step(&self) { self.inner.borrow_mut().step(); }
+    /// the events of the seat's turns since the last call
+    pub fn take_events(&self) -> Vec<Event> { std::mem::take(&mut self.inner.borrow_mut().queue) }
+    /// The seat publishes one prop of a node of its own (and sends it at once).
+    pub fn put(&mut self, eid: &str, prop: &str, value: J) { let mut i = self.inner.borrow_mut(); i.kit.put(eid, prop, value); i.step(); }
+    /// The seat's owner side refuses an entity (a value it could not export), as it tells the peer.
+    pub fn refuse(&mut self, eid: &str, _prop: &str, why: &str) { self.send(vec![Op::Val { id: eid.into(), r: 1e9, t: None, rid: None, body: ValBody::Refused(why.into()) }]); }
+    /// The seat removes a node (retires it): the peer is told it is gone.
+    pub fn retire(&mut self, eid: &str) { let mut i = self.inner.borrow_mut(); i.kit.retire(eid); i.step(); }
+    /// Ops the seat sends to the peer (answers to writes, for the loop's tests).
+    pub fn send(&mut self, ops: Vec<Op>) {
+        let mut i = self.inner.borrow_mut();
+        let f = i.kit.link.send(ops).expect("the link is open");
+        i.kit.ctl.send(&f).unwrap();
     }
-    /// The seat's table could not store a value (it did not fit): the cell is Refused, and its value says why, as the seat's driver writes it.
-    pub fn refuse(&mut self, eid: &str, prop: &str, why: &str) {
-        let k = key(eid, prop);
-        let rev = self.revs.get(&k).copied().unwrap_or(0.0) + 1.0;
-        self.table.mark(&k, rev, CellState::Refused, why).unwrap();
-        self.revs.insert(k, rev);
-    }
-    /// The seat removes a node (retires it): every cell it wrote for it, and its node cell, become Gone.
-    pub fn retire(&mut self, eid: &str) {
-        let prefix = format!("{eid}\u{1}");
-        let keys: Vec<String> = self.revs.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
-        for k in keys {
-            let rev = self.revs[&k] + 1.0;
-            self.table.mark(&k, rev, CellState::Gone, "").unwrap();
-            self.revs.insert(k, rev);
-        }
-        let node = format!("{eid}\u{1}");
-        let rev = self.revs.get(&node).copied().unwrap_or(0.0) + 1.0;
-        self.table.mark(&node, rev, CellState::Gone, "").unwrap();
-        self.revs.insert(node, rev);
-    }
-    /// The seat's turn as the reader of the peer's table, as its driver does it: read the count, scan, say it has been seen and take the peer's acknowledgement.
-    pub fn acks(&mut self) {
-        let r = self.reader();
-        let seen = Reclaim::before(&r);
-        let _ = r.scan("", 1_000_000, 32).unwrap();
-        self.rec.after(seen, &r, &mut self.table, 1_000_000, 32).unwrap();
-    }
-    /// What the peer has published: a reader of the peer's table.
-    pub fn reader(&self) -> CellsReader { CellsReader::attach(format!("/gl-{}-pc", self.name)).expect("the peer's table") }
+    /// A frame of the seat's, as it is (a gap, a bye).
+    pub fn send_frame(&mut self, f: &graphlink_core::frame::Frame) { self.inner.borrow_mut().kit.ctl.send(f).unwrap(); }
+    pub fn bye(&mut self, why: &str) -> graphlink_core::frame::Frame { self.inner.borrow_mut().kit.link.bye(why) }
+    /// What the peer shows now (the seat's turn is taken first).
+    pub fn reader(&self) -> Reader { Reader(self.clone()) }
 }
 
-/// The value of a live cell (a refused or gone cell is `None`).
-pub fn cell(r: &CellsReader, eid: &str, prop: &str) -> Option<J> {
-    r.get(&key(eid, prop), 1_000_000, 32).unwrap().filter(|c| c.state == graphlink_shm::cells::CellState::Live).map(|c| c.value)
+pub struct Reader(FakeSeat);
+impl Reader {
+    pub fn get(&self, eid: &str, prop: &str) -> Option<J> { self.0.step(); self.0.inner.borrow().kit.read(eid, prop) }
 }
 
-impl Drop for FakeSeat { fn drop(&mut self) { for r in ["ctl", "sc", "pc"] { let _ = remove_region(&format!("/gl-{}-{r}", self.name)); } } }
-
+/// The value of a prop the peer shows (a gone or refused node is `None`).
+pub fn cell(r: &Reader, eid: &str, prop: &str) -> Option<J> { r.get(eid, prop) }
 
 /// The path of the model the model tests use: MEMBRAMA_TEST_MODEL names a Qwen3 chat gguf. Without it a test says so and passes, so CI never needs a model.
 /// A process may start the backend once and the crate says contexts must not be built in parallel, and a model held in a static outlives the Metal

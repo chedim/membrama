@@ -55,7 +55,7 @@ fn v2_generation_pumps_abort_and_preserves_unrelated_events() {
     let mut link = Link::new(Me { ns: "membrane".into(), build: "test".into(), epoch: 1.0, support: vec![1, 2], initiator: true });
     ctl.send(&link.open()).unwrap();
     let p = V2Params { queue_bytes: 8192, window: 128, stall_s: 60.0, reassembly_bytes: 100000 };
-    let mut peer = Peer::attach_with(&name, "membrama", &common::NUMBERS, Some(p)).unwrap();
+    let mut peer = Peer::attach(&name, "membrama", p).unwrap();
     peer.poll().unwrap();
     while let Some(f) = ctl.recv().unwrap() { link.receive(f); }
     let sub = link.send(vec![Op::Sub { target: Target::Prefix("membrama::".into()), props: None, limit: None }]).unwrap();
@@ -64,15 +64,15 @@ fn v2_generation_pumps_abort_and_preserves_unrelated_events() {
     handler.tick(&mut peer, &mut FakeGen::default()).unwrap();
     while let Some(f) = ctl.recv().unwrap() { link.receive(f); }
     let vals = vec![
-        Op::Val { id: "membrane::LlmPart:1:0".into(), r: 1.0, rid: None, body: ValBody::Props(json!({"kind":"text", "text":"hello"})) },
-        Op::Val { id: "membrane::LlmRequest:1".into(), r: 1.0, rid: None, body: ValBody::Props(json!({"server":"membrama", "parts":["membrane::LlmPart:1:0"], "settings":{"max_new":10}})) },
+        Op::Val { id: "membrane::LlmPart:1:0".into(), r: 1.0, t: None, rid: None, body: ValBody::Props(json!({"kind":"text", "text":"hello"})) },
+        Op::Val { id: "membrane::LlmRequest:1".into(), r: 1.0, t: None, rid: None, body: ValBody::Props(json!({"server":"membrama", "parts":["membrane::LlmPart:1:0"], "settings":{"max_new":10}})) },
     ];
     let f = link.send(vals).unwrap(); ctl.send(&f).unwrap();
     struct During<'a> { ctl: &'a mut Shm, link: &'a mut Link, stopped: bool }
     impl Generator for During<'_> {
         fn generate(&mut self, _: &Job, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Usage, String> {
             let f = self.link.send(vec![
-                Op::Val { id: "membrane::LlmRequest:1".into(), r: 2.0, rid: None, body: ValBody::Props(json!({"abort":true})) },
+                Op::Val { id: "membrane::LlmRequest:1".into(), r: 2.0, t: None, rid: None, body: ValBody::Props(json!({"abort":true})) },
                 Op::Res { wid: "other".into(), refused: None },
             ]).unwrap();
             self.ctl.send(&f).unwrap();
@@ -138,20 +138,38 @@ fn a_request_is_run_once() {
 }
 
 #[test]
-fn a_long_reply_is_cut_into_chunks_on_character_boundaries() {
+fn a_long_reply_is_one_chunk_that_grows_whatever_its_size() {
     let (mut seat, mut peer, mut h) = started("t4");
     part(&mut seat, "1", 0, "hi");
     request(&mut seat, "1", 1, json!({"max_new": 4000}));
-    let mut g = FakeGen { pieces: vec!["é".to_string(); 2500], ..Default::default() };   // 5000 bytes, two bytes a character
+    let mut g = FakeGen { pieces: vec!["\u{e9}".to_string(); 2500], ..Default::default() };   // 5000 bytes
     ticks(&mut h, &mut peer, &mut g);
+    seat.run(&mut peer);   // the link has a window: the last values of a long stream wait for the seat's acknowledgement
     let r = seat.reader();
-    let c0 = cell(&r, "membrama::Chunk:1:0", "text").unwrap(); let c1 = cell(&r, "membrama::Chunk:1:1", "text").unwrap();
-    // a cell's value cap holds the whole CBOR item: a string this long has a 3-byte header, so a chunk is at most cap - 3 bytes, cut on a character
-    let full = (common::NUMBERS.val_cap as usize - 3) / 2 * 2;
-    assert_eq!(c0.as_str().unwrap().len(), full);
-    assert_eq!(c1.as_str().unwrap().len(), 5000 - full);
-    assert_eq!(cell(&r, "membrama::Reply:1", "chunks"), Some(json!(2)));
-    assert_eq!(format!("{}{}", c0.as_str().unwrap(), c1.as_str().unwrap()), "é".repeat(2500));
+    assert_eq!(cell(&r, "membrama::Chunk:1:0", "text"), Some(json!("\u{e9}".repeat(2500))));
+    assert_eq!(cell(&r, "membrama::Chunk:1:1", "text"), None, "no second chunk: the size of a reply is not a reason to cut it");
+    assert_eq!(cell(&r, "membrama::Reply:1", "chunks"), Some(json!(1)));
+}
+
+#[test]
+fn the_reply_streams_while_the_model_writes() {
+    // the text so far is shown at every piece (the chunk is rewritten as it grows), not at the end of the request
+    struct Watch { seat: FakeSeat, seen: Vec<String> }
+    impl Generator for Watch {
+        fn generate(&mut self, _job: &Job, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Usage, String> {
+            for p in ["a", "b", "c"] {
+                on_text(p);
+                self.seen.push(cell(&self.seat.reader(), "membrama::Chunk:1:0", "text").and_then(|v| v.as_str().map(String::from)).unwrap_or_default());
+            }
+            Ok(Usage::default())
+        }
+    }
+    let (mut seat, mut peer, mut h) = started("t4s");
+    part(&mut seat, "1", 0, "hi");
+    request(&mut seat, "1", 1, json!({"max_new": 4}));
+    let mut g = Watch { seat: seat.clone(), seen: vec![] };
+    for _ in 0..5 { h.tick(&mut peer, &mut g).unwrap(); }
+    assert_eq!(g.seen, vec!["a", "ab", "abc"]);
 }
 
 #[test]
